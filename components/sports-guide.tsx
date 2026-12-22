@@ -5,6 +5,7 @@ import useSWR from "swr"
 import { Activity, Star } from "lucide-react"
 import { AskSlate } from "@/components/ask-slate"
 import { LiveCrawl } from "@/components/live-crawl"
+import { CfpBracketSection } from "@/components/cfp-bracket"
 import { AuthStatus } from "@/components/auth-status"
 import { GameCard } from "@/components/game-card"
 import { KeyDates } from "@/components/key-dates"
@@ -25,8 +26,9 @@ import {
   type StandingsBoard,
   type StatcastHighlight,
 } from "@/lib/espn"
+import type { CfpBracket } from "@/lib/cfp"
 import { getTeamViews, gameViewScore, type TeamViewMap } from "@/lib/team-views"
-import { getSeasonalCategoryOrder, rankLeaguesByActivity } from "@/lib/season"
+import { getSeasonalCategoryOrder, leaguePopularity, rankLeaguesByPopularity } from "@/lib/season"
 
 const fetcher = (url: string) => fetch(url).then((res) => res.json() as Promise<SportsData>)
 
@@ -39,6 +41,7 @@ export function SportsGuide({
   f1Standings: initialF1Standings,
   pgaLeaderboard: initialPGALeaderboard,
   standingsBoards: initialStandingsBoards,
+  cfp: initialCfp,
   fetchedAt: initialFetchedAt,
 }: {
   games: Game[]
@@ -47,10 +50,11 @@ export function SportsGuide({
   f1Standings: { drivers: F1Driver[]; constructors: F1Constructor[] }
   pgaLeaderboard: PGAPlayer[]
   standingsBoards: StandingsBoard[]
+  cfp: CfpBracket | null
   fetchedAt: string
 }) {
   const { data } = useSWR<SportsData>("/api/games", fetcher, {
-    fallbackData: { games: initialGames, news: initialNews, statcast: initialStatcast, f1Standings: initialF1Standings, pgaLeaderboard: initialPGALeaderboard, standingsBoards: initialStandingsBoards, fetchedAt: initialFetchedAt },
+    fallbackData: { games: initialGames, news: initialNews, statcast: initialStatcast, f1Standings: initialF1Standings, pgaLeaderboard: initialPGALeaderboard, standingsBoards: initialStandingsBoards, cfp: initialCfp, fetchedAt: initialFetchedAt },
     refreshInterval: 60_000,
     refreshWhenHidden: true,
     revalidateOnFocus: true,
@@ -65,6 +69,7 @@ export function SportsGuide({
   const f1Standings = data?.f1Standings ?? initialF1Standings
   const pgaLeaderboard = data?.pgaLeaderboard ?? initialPGALeaderboard
   const standingsBoards = data?.standingsBoards ?? initialStandingsBoards
+  const cfp = data ? data.cfp : initialCfp
   const fetchedAt = data?.fetchedAt ?? initialFetchedAt
 
   const [filter, setFilter] = useState<Filter>("all")
@@ -72,8 +77,7 @@ export function SportsGuide({
   const [updated, setUpdated] = useState<string>("")
   const [teamViews, setTeamViews] = useState<TeamViewMap>({})
 
-  // Sport priority follows the schedule: live first, then sports playing today,
-  // then sports with games later this week, then whatever is merely in season.
+  // In-season sports ranked by popularity; idle and off-season sports go last.
   const CATEGORY_ORDER = useMemo<LeagueCategory[]>(() => getSeasonalCategoryOrder(games), [games])
 
   useEffect(() => {
@@ -100,20 +104,17 @@ export function SportsGuide({
         .filter((g) => g.state === "in")
         .sort(
           (a, b) =>
-            CATEGORY_ORDER.indexOf(a.category) - CATEGORY_ORDER.indexOf(b.category) ||
+            leaguePopularity(a.leagueId) - leaguePopularity(b.leagueId) ||
             new Date(a.date).getTime() - new Date(b.date).getTime(),
         ),
-    [games, CATEGORY_ORDER],
+    [games],
   )
 
   const activeLeagues = useMemo(() => {
     const ids = new Set(games.map((g) => g.leagueId))
     const inGuide = LEAGUES.filter((l) => ids.has(l.id))
     const byCategory = CATEGORY_ORDER.flatMap((category) =>
-      rankLeaguesByActivity(
-        inGuide.filter((l) => l.category === category),
-        games,
-      ),
+      rankLeaguesByPopularity(inGuide.filter((l) => l.category === category)),
     )
     return byCategory
   }, [games, CATEGORY_ORDER])
@@ -167,6 +168,8 @@ export function SportsGuide({
         const statePriority = (g: Game) => (g.state === "in" ? 0 : g.isToday ? 1 : 2)
         const stateDiff = statePriority(a) - statePriority(b)
         if (stateDiff !== 0) return stateDiff
+        const playoffDiff = Number(Boolean(b.stage)) - Number(Boolean(a.stage))
+        if (playoffDiff !== 0) return playoffDiff
         const viewDiff =
           gameViewScore(b.competitors.map((c) => c.name), teamViews) -
           gameViewScore(a.competitors.map((c) => c.name), teamViews)
@@ -183,9 +186,8 @@ export function SportsGuide({
 
     return ordered
       .map(({ category, status }) => {
-        const leaguesInCat = rankLeaguesByActivity(
+        const leaguesInCat = rankLeaguesByPopularity(
           LEAGUES.filter((l) => l.category === category && byLeague.has(l.id)),
-          filtered,
         )
         return {
           category,
@@ -273,6 +275,10 @@ export function SportsGuide({
 
       {/* Live scores / upcoming crawl */}
       <LiveCrawl games={games} />
+
+      {cfp && (filter === "all" || filter === "ncaaf" || filter === "cat:Football") ? (
+        <CfpBracketSection bracket={cfp} />
+      ) : null}
 
       {/* Two-column layout: sticky Ask panel left, scrollable content right */}
       <div className="mt-8 flex flex-col gap-6 lg:flex-row lg:items-start lg:gap-8">

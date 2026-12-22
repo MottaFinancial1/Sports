@@ -2,8 +2,8 @@
 
 import { useEffect, useMemo, useState } from "react"
 import { ArrowRight, Zap } from "lucide-react"
-import { isFavoriteGame, LEAGUES, type Game, type LeagueCategory } from "@/lib/espn"
-import { isCategoryInSeason } from "@/lib/season"
+import { isFavoriteGame, type Game, type LeagueCategory } from "@/lib/espn"
+import { isCategoryInSeason, leaguePopularity } from "@/lib/season"
 
 export type CategoryStatus = "live" | "soon" | "scheduled" | "done"
 
@@ -19,8 +19,6 @@ export function categoryStatus(games: Game[], now: number): CategoryStatus {
   return Math.min(...upcoming) - now <= SOON_WINDOW_MS ? "soon" : "scheduled"
 }
 
-const STATUS_RANK: Record<CategoryStatus, number> = { live: 0, soon: 1, scheduled: 2, done: 3 }
-
 export function orderCategories(
   categories: { category: LeagueCategory; games: Game[] }[],
   priority: LeagueCategory[],
@@ -29,8 +27,9 @@ export function orderCategories(
   return categories
     .map(({ category, games }) => ({ category, status: categoryStatus(games, now) }))
     .sort((a, b) => {
-      const rank = STATUS_RANK[a.status] - STATUS_RANK[b.status]
-      if (rank !== 0) return rank
+      // Popularity decides, except that sports with nothing left to play go last.
+      const done = Number(a.status === "done") - Number(b.status === "done")
+      if (done !== 0) return done
       return priority.indexOf(a.category) - priority.indexOf(b.category)
     })
 }
@@ -40,8 +39,7 @@ export function orderCategories(
 const FEATURE_TIE_WINDOW_MS = 12 * 60 * 60 * 1000
 
 function leagueRank(game: Game): number {
-  const i = LEAGUES.findIndex((l) => l.id === game.leagueId)
-  return i === -1 ? LEAGUES.length : i
+  return leaguePopularity(game.leagueId)
 }
 
 function pickFeaturedGame(games: Game[], now: number): Game | undefined {
@@ -228,8 +226,7 @@ export function SportSpotlight({
       now,
     )
 
-    // `priority` is already ordered by what's being played (live, today, this
-    // week), so the spotlight just follows the schedule. Sports that are
+    // `priority` is in-season sports ranked by popularity. Sports that are
     // off-season on paper only show up once they're live or about to start.
     const visible = ordered.filter(
       (c) =>

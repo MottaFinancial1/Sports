@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react"
 import type { Game } from "@/lib/espn"
-import { getSeasonalCategoryOrder } from "@/lib/season"
+import { leaguePopularity } from "@/lib/season"
 
 interface CrawlItem {
   id: string
@@ -45,10 +45,9 @@ function buildItems(games: Game[]): CrawlItem[] {
   const sevenDays = now + 7 * 24 * 60 * 60 * 1000
 
   const filtered = games.filter(passesTickerRules)
-  const categoryOrder = getSeasonalCategoryOrder(games)
-  const sportRank = (g: Game) => categoryOrder.indexOf(g.category)
+  const sportRank = (g: Game) => leaguePopularity(g.leagueId)
 
-  // Live games — sorted by sport priority, golf capped at 3
+  // Live games — sorted by league popularity, golf capped at 3
   const liveByLeague = new Map<string, number>()
   const live = filtered
     .filter((g) => g.state === "in")
