@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react"
 import { ExternalLink, Radio, Tv } from "lucide-react"
 import type { Game, ProbablePitcher } from "@/lib/espn"
+import { bowlName } from "@/lib/cfp"
 import { recordTeamView } from "@/lib/team-views"
 import { getGameVibe, type VibeTone } from "@/lib/game-vibe"
 
@@ -13,7 +14,7 @@ const VIBE_TONE_CLASS: Record<VibeTone, string> = {
   neutral: "border-border bg-muted/40 text-muted-foreground",
 }
 
-function GameTime({ iso, state }: { iso: string; state: Game["state"] }) {
+export function GameTime({ iso, state }: { iso: string; state: Game["state"] }) {
   const [label, setLabel] = useState<string>("")
   const [dateLabel, setDateLabel] = useState<string>("")
 
@@ -168,6 +169,11 @@ export function GameCard({ game }: { game: Game }) {
               Wk {game.week}
             </span>
           ) : null}
+          {game.stage ? (
+            <span className="rounded-full bg-primary px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-primary-foreground">
+              {game.stage}
+            </span>
+          ) : null}
           {vibe ? (
             <span
               className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider ${VIBE_TONE_CLASS[vibe.tone]}`}
@@ -220,6 +226,12 @@ export function GameCard({ game }: { game: Game }) {
           ))}
         </div>
       )}
+
+      {!isEvent && game.category === "Football" && game.note ? (
+        <p className="truncate text-xs text-muted-foreground" title={game.note}>
+          {bowlName(game.note)}
+        </p>
+      ) : null}
 
       <div className="mt-auto flex items-start gap-2 border-t border-border pt-3">
         {game.state === "in" ? (

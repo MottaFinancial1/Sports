@@ -14,16 +14,37 @@ interface SeasonWindow {
   endDay: number
 }
 
-// Tie-break order, used only when two categories are equally active.
-const BASE_ORDER: LeagueCategory[] = [
-  "Baseball",
-  "Soccer",
+// Sports ranked by US popularity. The top four follow Gallup's August 2026
+// "favorite sport to watch" poll: football 31%, basketball 11%, baseball 10%,
+// soccer 9%. The order below them is an editorial call.
+const POPULARITY_ORDER: LeagueCategory[] = [
   "Football",
   "Basketball",
+  "Baseball",
+  "Soccer",
   "Motorsport",
   "Golf",
   "Tennis",
 ]
+
+// Leagues ranked by US popularity (editorial, consistent with the sport order
+// above). Used for filter chips, live games, the ticker, and league sections.
+const LEAGUE_POPULARITY: string[] = [
+  "nfl", "ncaaf",
+  "nba", "ncaam",
+  "mlb", "aaa",
+  "wc", "euro", "copa", "epl", "ucl", "laliga", "mls", "bundesliga", "seriea", "ligue1",
+  "gold", "unl", "cnl", "afcon", "asian", "uel", "uecl", "intl",
+  "f1",
+  "pga",
+  "atp", "wta",
+]
+
+/** Popularity position of a league (0 = most popular). Unknown leagues sort last. */
+export function leaguePopularity(leagueId: string): number {
+  const i = LEAGUE_POPULARITY.indexOf(leagueId)
+  return i === -1 ? LEAGUE_POPULARITY.length : i
+}
 
 const CATEGORY_SEASONS: Record<LeagueCategory, SeasonWindow[]> = {
   // MLB regular season (late March–Sept) + playoffs/World Series (Oct–early Nov),
@@ -68,13 +89,15 @@ export type SeasonStatus =
   | "stray" // off-season, but a game is still on the schedule
   | "off-season"
 
-const STATUS_RANK: Record<SeasonStatus, number> = {
+// Anything being played this week is equally "in season"; popularity decides
+// the order from there. Live games have their own section at the top.
+const STATUS_TIER: Record<SeasonStatus, number> = {
   live: 0,
-  today: 1,
-  week: 2,
-  "in-season": 3,
-  stray: 4,
-  "off-season": 5,
+  today: 0,
+  week: 0,
+  "in-season": 1,
+  stray: 2,
+  "off-season": 3,
 }
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000
@@ -115,30 +138,21 @@ export function getCategorySeasonStatus(
 }
 
 /**
- * Orders categories by what's actually being played: live first, then sports
- * with games today, then games later this week, then everything else by
- * calendar season. No sport is pinned; the order follows the schedule.
+ * Orders categories by popularity, with sports that are being played this week
+ * ahead of sports that are idle or off-season.
  */
 export function getSeasonalCategoryOrder(games: Game[] = [], now: Date = new Date()): LeagueCategory[] {
-  const status = new Map(BASE_ORDER.map((c) => [c, getCategorySeasonStatus(c, games, now)]))
-  return [...BASE_ORDER].sort(
-    (a, b) => STATUS_RANK[status.get(a)!] - STATUS_RANK[status.get(b)!] || BASE_ORDER.indexOf(a) - BASE_ORDER.indexOf(b),
+  const status = new Map(POPULARITY_ORDER.map((c) => [c, getCategorySeasonStatus(c, games, now)]))
+  return [...POPULARITY_ORDER].sort(
+    (a, b) =>
+      STATUS_TIER[status.get(a)!] - STATUS_TIER[status.get(b)!] ||
+      POPULARITY_ORDER.indexOf(a) - POPULARITY_ORDER.indexOf(b),
   )
 }
 
-/** Orders leagues within a category: live, then today, then this week, then the rest. Stable otherwise. */
-export function rankLeaguesByActivity<T extends { id: string }>(leagues: T[], games: Game[]): T[] {
-  const tier = (id: string) => {
-    const g = games.filter((x) => x.leagueId === id)
-    if (g.some((x) => x.state === "in")) return 0
-    if (g.some((x) => x.isToday)) return 1
-    if (g.some((x) => x.state === "pre")) return 2
-    return g.length > 0 ? 3 : 4
-  }
-  return leagues
-    .map((l, i) => ({ l, i, t: tier(l.id) }))
-    .sort((a, b) => a.t - b.t || a.i - b.i)
-    .map((x) => x.l)
+/** Orders leagues by popularity. */
+export function rankLeaguesByPopularity<T extends { id: string }>(leagues: T[]): T[] {
+  return [...leagues].sort((a, b) => leaguePopularity(a.id) - leaguePopularity(b.id))
 }
 
 const STATUS_DESCRIPTION: Record<SeasonStatus, string> = {
@@ -150,7 +164,7 @@ const STATUS_DESCRIPTION: Record<SeasonStatus, string> = {
   "off-season": "off-season",
 }
 
-/** A short, model-friendly summary of what's actually being played, most active first. */
+/** A short, model-friendly summary of what's being played: in-season first, by popularity. */
 export function describeSeasonalContext(games: Game[], now: Date = new Date()): string {
   return getSeasonalCategoryOrder(games, now)
     .map((category) => {
@@ -184,6 +198,7 @@ export function getSeasonalSuggestions(games: Game[], now: Date = new Date(), li
     (c) => getCategorySeasonStatus(c, games, now) !== "off-season",
   )
   const picks: string[] = ["Any big trades today?"]
+  if (games.some((g) => g.stage?.startsWith("CFP"))) picks.unshift("Who's left in the CFP bracket?")
   active.forEach((category, i) => {
     const options = CATEGORY_SUGGESTIONS[category]
     picks.push(...(i === 0 ? options : options.slice(0, 1)))

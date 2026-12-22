@@ -1,6 +1,7 @@
 import { streamText, stepCountIs, tool, createUIMessageStreamResponse, convertToModelMessages, type UIMessage } from 'ai'
 import { z } from 'zod'
 import { getTodaysGames } from '@/lib/espn'
+import { describeCfpBracket } from '@/lib/cfp'
 import { getGameVibe } from '@/lib/game-vibe'
 import { describeSeasonalContext, getSeasonalCategoryOrder } from '@/lib/season'
 
@@ -105,7 +106,7 @@ export async function POST(req: Request) {
       return Response.json({ error: 'Question required' }, { status: 400 })
     }
 
-    const { games } = await getTodaysGames()
+    const { games, cfp } = await getTodaysGames()
 
     const now = new Date()
     // Rank what's on the board by what's actually being played: sports that are
@@ -350,9 +351,12 @@ When summarizing a live or completed game (or previewing an upcoming one), lead 
 - All sports: "shootout" (points/goals flying), "nail-biter" (razor-thin margin), "instant classic" (dramatic, went to OT/extras and stayed close), "statement game" (a favorite dominating), "defensive masterclass" (elite low-scoring effort), "must-win" (elimination or standings stakes), "revenge game" (rematch after a prior loss), "rivalry match" (historic rivalry), "upset alert" (an underdog leading/beating a favorite).
 - The "Vibe" tag in the schedule context below is the deterministic read of each game — treat it as a strong hint, and enrich it with the stakes (records, standings, elimination, rivalry, revenge angle) when you know them.
 
-Season snapshot (most active first):
+Season snapshot (in-season sports first, ranked by popularity):
 ${seasonalContext}
-
+${cfp ? `
+College Football Playoff bracket (seeds in parentheses, live from ESPN; trust this over general knowledge):
+${describeCfpBracket(cfp)}
+` : ''}
 Current live schedule context:
 ${scheduleContext}`,
       ...(recentMessages ? { messages: recentMessages } : { prompt: question }),

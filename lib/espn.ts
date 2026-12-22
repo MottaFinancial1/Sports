@@ -3,6 +3,7 @@
 // default, so this naturally rolls over to a new day. We revalidate on a
 // short interval so times/scores stay fresh and the date updates on its own.
 
+import { buildCfpBracket, cfpStage, type CfpBracket } from "./cfp"
 import { isCategoryInSeason } from "./season"
 
 // Personalized sport ranking: Baseball, Football, Soccer, Motorsport (F1),
@@ -99,6 +100,7 @@ export interface Competitor {
   isHome: boolean
   winner?: boolean
   record?: string
+  rank?: number // College poll rank, or the CFP seed for playoff games
   probablePitcher?: ProbablePitcher
   // Tennis: individual set scores e.g. ["6", "4", "7"]
   sets?: string[]
@@ -121,7 +123,8 @@ export interface Game {
   broadcasts: string[]
   venue?: string
   note?: string
-  week?: number // NFL/NCAAF week number
+  week?: number // NFL/NCAAF regular-season week number
+  stage?: string // College Football Playoff round, e.g. "CFP Quarterfinal"
   round?: string // Tennis: e.g. "Round of 128", "Quarterfinals", "Final"
   link?: string // Live stats / box score page (ESPN Gamecast or MiLB Gameday)
   leaders?: GameLeader[] // Star performers (populated for live games)
@@ -152,6 +155,7 @@ interface EspnEvent {
   shortName?: string
   date?: string
   week?: { number?: number }
+  season?: { type?: number } // 2 = regular season, 3 = postseason
   links?: { text?: string; href?: string }[]
   competitions?: EspnCompetition[]
   // Tennis scoreboards nest matches under groupings (e.g. "Men's Singles").
@@ -189,6 +193,7 @@ interface EspnCompetitor {
   team?: { displayName?: string; shortDisplayName?: string; abbreviation?: string; logo?: string }
   athlete?: { displayName?: string; shortName?: string; flag?: { href?: string } }
   records?: { summary?: string }[]
+  curatedRank?: { current?: number } // 99 when unranked
   probables?: EspnProbable[]
   leaders?: EspnLeaderGroup[]
   // Tennis: set-by-set scores
@@ -241,6 +246,7 @@ function mapCompetitor(c: EspnCompetitor): Competitor {
     isHome: c.homeAway === "home",
     winner: c.winner,
     record: c.records?.[0]?.summary,
+    rank: c.curatedRank?.current && c.curatedRank.current <= 25 ? c.curatedRank.current : undefined,
     probablePitcher: mapProbablePitcher(c),
     sets,
   }
@@ -351,6 +357,20 @@ async function fetchLeague(league: LeagueConfig): Promise<Game[]> {
 }
 
 /**
+ * ESPN's undated NFL scoreboard sticks to the finished week until midweek, so
+ * from Monday night on it has no upcoming games. Add the next seven days.
+ */
+async function fetchNFLWeek(league: LeagueConfig): Promise<Game[]> {
+  const [base, ...days] = await Promise.all([
+    fetchLeagueRaw(league),
+    ...upcomingDays(7).map((d) => fetchLeagueCached(league, d)),
+  ])
+  const byId = new Map<string, Game>()
+  for (const g of [...days.flatMap((r) => r.games), ...base.games]) byId.set(g.id, g)
+  return Array.from(byId.values())
+}
+
+/**
  * Soccer is scheduled on specific match days, and ESPN's undated scoreboard
  * only returns a single day, which is often a past one. This returns what's
  * actually relevant: live matches, today's slate, and everything in the next
@@ -439,7 +459,10 @@ async function fetchLeagueRaw(league: LeagueConfig, date?: string): Promise<Leag
           venue: comp.venue?.fullName,
           note: isTennis ? event.name : (comp.notes?.[0]?.headline ?? undefined),
           round: tennisRound,
-          week: isFootball ? (event.week?.number ?? data.week?.number) : undefined,
+          // ESPN files every bowl and playoff game under postseason "week 1",
+          // so a week number only means something in the regular season.
+          week: isFootball && event.season?.type !== 3 ? (event.week?.number ?? data.week?.number) : undefined,
+          stage: league.id === "ncaaf" ? cfpStage(comp.notes?.[0]?.headline) : undefined,
           link:
             (event.links ?? []).find((l) => l.text === "Gamecast")?.href ??
             (event.links ?? []).find((l) => l.text === "Box Score")?.href ??
@@ -1171,20 +1194,20 @@ export async function getTopStandings(now: Date = new Date()): Promise<Standings
   const inBasketball = isCategoryInSeason("Basketball", now)
   const boards = await Promise.all([
     inFootball
-      ? fetchPollBoard(
-          "cfb",
-          "College Football",
-          "https://site.api.espn.com/apis/site/v2/sports/football/college-football/rankings",
-          "Football",
-        )
-      : null,
-    inFootball
       ? fetchConferenceBoard(
           "nfl",
           "NFL",
           "https://site.api.espn.com/apis/v2/sports/football/nfl/standings",
           "Football",
           5,
+        )
+      : null,
+    inFootball
+      ? fetchPollBoard(
+          "cfb",
+          "College Football",
+          "https://site.api.espn.com/apis/site/v2/sports/football/college-football/rankings",
+          "Football",
         )
       : null,
     inBasketball
@@ -1215,16 +1238,35 @@ export interface SportsData {
   f1Standings: { drivers: F1Driver[]; constructors: F1Constructor[] }
   pgaLeaderboard: PGAPlayer[]
   standingsBoards: StandingsBoard[]
+  cfp: CfpBracket | null
   fetchedAt: string
 }
 
 const MAX_SOCCER_GAMES_PER_LEAGUE = 24
+
+const UPCOMING_WINDOW_DAYS = 14
+
+/**
+ * Whether a game belongs on the board now. ESPN keeps returning the last event
+ * of a finished season, which left off-season sports on the page for weeks.
+ */
+function isCurrentGame(g: Game, today: string): boolean {
+  if (g.state === "in") return true
+  const day = etDayOfIso(g.date)
+  if (!day) return false
+  const daysAway = daysBetween(today, day)
+  if (g.state === "pre") return daysAway <= UPCOMING_WINDOW_DAYS
+  // Golf and F1 events are dated by their first day and run several more.
+  const keepDays = g.category === "Golf" || g.category === "Motorsport" ? 5 : 2
+  return daysAway <= 0 && daysAway >= -keepDays
+}
 
 export async function getTodaysGames(): Promise<SportsData> {
   const [results, news, statcast, f1Standings, pgaLeaderboard, standingsBoards] = await Promise.all([
     Promise.all(LEAGUES.map((league) => {
       if (league.id === "aaa") return fetchStormChasers()
       if (league.id === "mlb") return fetchMLBGames()
+      if (league.id === "nfl") return fetchNFLWeek(league)
       if (league.category === "Soccer") return fetchSoccerWeek(league)
       return fetchLeague(league)
     })),
@@ -1237,16 +1279,13 @@ export async function getTodaysGames(): Promise<SportsData> {
   // Stamp isToday: compare each game's date against today's YYYYMMDD string
   // so the client can sort/filter without re-parsing dates in multiple places.
   const todayStr = todayESPN() // "YYYYMMDD"
-  const todayYMD = `${todayStr.slice(0, 4)}-${todayStr.slice(4, 6)}-${todayStr.slice(6, 8)}`
-  const stamped = results.flat().map((g) => ({
-    ...g,
-    // Soccer now spans a full week of fixtures, so a finished match only
-    // counts as "today" if it was actually played today.
-    isToday:
-      g.category === "Soccer"
-        ? g.state === "in" || etDayOfIso(g.date) === todayStr
-        : g.state === "in" || g.state === "post" || g.date.startsWith(todayYMD),
-  }))
+  const all = results.flat()
+  // The bracket needs every playoff game, including rounds outside the window.
+  const cfp = buildCfpBracket(all)
+  const stamped = all
+    .filter((g) => isCurrentGame(g, todayStr))
+    // Compare US Eastern days: a 7pm ET tip-off is already tomorrow in UTC.
+    .map((g) => ({ ...g, isToday: g.state === "in" || etDayOfIso(g.date) === todayStr }))
 
   // A week of soccer can be a lot of cards (international windows especially).
   // Keep each league's live and today's matches, then the soonest upcoming.
@@ -1264,5 +1303,17 @@ export async function getTodaysGames(): Promise<SportsData> {
     }
   }
   const games = stamped.filter((g) => g.category !== "Soccer" || kept.has(g))
-  return { games, news, statcast, f1Standings, pgaLeaderboard, standingsBoards, fetchedAt: new Date().toISOString() }
+  // Tables for sports that aren't being played right now stay off the page.
+  const showF1 = isCategoryInSeason("Motorsport") || games.some((g) => g.leagueId === "f1")
+  const showPGA = games.some((g) => g.leagueId === "pga" && g.state !== "pre")
+  return {
+    games,
+    news,
+    statcast,
+    f1Standings: showF1 ? f1Standings : { drivers: [], constructors: [] },
+    pgaLeaderboard: showPGA ? pgaLeaderboard : [],
+    standingsBoards,
+    cfp,
+    fetchedAt: new Date().toISOString(),
+  }
 }
