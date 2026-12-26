@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useChat } from '@ai-sdk/react'
 import { DefaultChatTransport, getToolName, isTextUIPart, isToolUIPart, type UIMessage } from 'ai'
 import ReactMarkdown from 'react-markdown'
-import { AlertCircle, Bot, Check, CircleCheck, Copy, ExternalLink, RotateCw, Send, Sparkles, X } from 'lucide-react'
+import { AlertCircle, Bot, Check, CircleCheck, Copy, ExternalLink, RotateCw, Send, Sparkles, Star, X } from 'lucide-react'
 import type { Game } from '@/lib/espn'
 import { getSeasonalSuggestions } from '@/lib/season'
 
@@ -19,6 +19,11 @@ const ACTIVE_LABELS: Record<string, string> = {
   statcastLeaderboard: 'Pulling Statcast leaders',
   nflTeamAnalytics: 'Crunching NFL team EPA',
   nhlData: 'Checking NHL standings and leaders',
+  standings: 'Pulling the standings',
+  rankings: 'Checking the polls',
+  injuries: 'Checking the injury report',
+  bettingLines: 'Pulling posted lines',
+  background: 'Pulling background',
   webSearch: 'Searching the web',
 }
 
@@ -29,6 +34,11 @@ const SOURCE_LABELS: Record<string, string> = {
   statcastLeaderboard: 'Baseball Savant',
   nflTeamAnalytics: 'nflverse',
   nhlData: 'NHL API',
+  standings: 'ESPN · MLB Stats',
+  rankings: 'ESPN polls',
+  injuries: 'ESPN injuries',
+  bettingLines: 'ESPN lines',
+  background: 'Wikipedia',
 }
 
 const FOLLOW_UPS: Record<string, string[]> = {
@@ -38,10 +48,78 @@ const FOLLOW_UPS: Record<string, string[]> = {
   statcastLeaderboard: ['Who is most likely to regress?', 'Show me the pitcher version'],
   nflTeamAnalytics: ['Which defenses are best against the pass?', 'Who is most overrated by record?'],
   nhlData: ['Who is on the playoff bubble?', 'Who leads in goals?'],
+  standings: ['Who is on the playoff bubble?', 'What is the toughest remaining schedule?'],
+  rankings: ['Who is the most overrated team in the poll?', 'Which ranked teams play this week?'],
+  injuries: ['Who is the biggest name out?', 'How does that change the matchup?'],
+  bettingLines: ['Which game has the closest line?', 'Where can I watch the biggest game?'],
+  background: ['What is the biggest rivalry here?', 'How is he playing this season?'],
   webSearch: ['What are insiders saying on social?', 'What does this mean for the standings?'],
 }
 
 type Source = { label: string; href?: string; unverified?: boolean }
+
+type GameCardData = {
+  id: string
+  league: string
+  state: 'pre' | 'in' | 'post'
+  status: string
+  date: string
+  broadcasts: string[]
+  link?: string
+  teams: { name: string; score?: string; isHome: boolean }[]
+}
+
+function getCards(message: UIMessage): GameCardData[] {
+  const cards: GameCardData[] = []
+  for (const part of getToolParts(message)) {
+    if (part.state !== 'output-available') continue
+    const output = part.output as { cards?: GameCardData[] } | string | undefined
+    if (output && typeof output === 'object' && Array.isArray(output.cards)) {
+      for (const card of output.cards) {
+        if (!cards.some((c) => c.id === card.id)) cards.push(card)
+      }
+    }
+  }
+  return cards.slice(0, 4)
+}
+
+const FAVORITE_KEY = 'ask-slate:favorite'
+
+function MiniGameCard({ card }: { card: GameCardData }) {
+  const live = card.state === 'in'
+  const when =
+    card.state === 'pre'
+      ? new Date(card.date).toLocaleString('en-US', { timeZone: 'America/New_York', weekday: 'short', hour: 'numeric', minute: '2-digit' }) + ' ET'
+      : card.status
+  const body = (
+    <>
+      <div className="flex items-center justify-between gap-2 font-mono text-[9px] font-bold uppercase tracking-wider">
+        <span className="text-muted-foreground">{card.league}</span>
+        <span className={live ? 'flex items-center gap-1 text-primary' : 'text-muted-foreground'}>
+          {live ? <span className="live-dot h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" /> : null}
+          {when}
+        </span>
+      </div>
+      {card.teams.map((t) => (
+        <div key={t.name} className="flex items-center justify-between gap-3 text-sm">
+          <span className="truncate font-semibold text-foreground">{t.name}</span>
+          <span className="font-mono font-bold tabular-nums text-foreground">{card.state === 'pre' ? '' : (t.score ?? '-')}</span>
+        </div>
+      ))}
+      {card.broadcasts.length > 0 ? (
+        <p className="truncate font-mono text-[10px] text-muted-foreground">{card.broadcasts.join(' · ')}</p>
+      ) : null}
+    </>
+  )
+  const className = 'flex min-w-[9.5rem] flex-1 flex-col gap-1 rounded-lg border border-border bg-background px-3 py-2 shadow-sm'
+  return card.link ? (
+    <a href={card.link} target="_blank" rel="noopener noreferrer" className={`${className} transition-colors hover:border-primary/40`}>
+      {body}
+    </a>
+  ) : (
+    <div className={className}>{body}</div>
+  )
+}
 
 const isUnverified = (output: unknown) =>
   typeof output === 'string' && output.startsWith('I could not verify')
@@ -138,10 +216,38 @@ export function AskSlate({ games = [] }: { games?: Game[] }) {
   const hydrated = useRef(false)
   const [input, setInput] = useState('')
   const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [favorite, setFavorite] = useState('')
+  const [editingFavorite, setEditingFavorite] = useState(false)
+  const favoriteRef = useRef('')
 
-  const { messages, sendMessage, status, setMessages, regenerate, error } = useChat({
-    transport: new DefaultChatTransport({ api: '/api/ask-slate' }),
-  })
+  const transport = useMemo(
+    () => new DefaultChatTransport({ api: '/api/ask-slate', body: () => ({ favorite: favoriteRef.current }) }),
+    [],
+  )
+  const { messages, sendMessage, status, setMessages, regenerate, error } = useChat({ transport })
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(FAVORITE_KEY) ?? ''
+      favoriteRef.current = saved
+      setFavorite(saved)
+    } catch {
+      // Storage blocked: favorites simply are not remembered.
+    }
+  }, [])
+
+  const saveFavorite = (value: string) => {
+    const clean = value.trim().slice(0, 40)
+    favoriteRef.current = clean
+    setFavorite(clean)
+    setEditingFavorite(false)
+    try {
+      if (clean) localStorage.setItem(FAVORITE_KEY, clean)
+      else localStorage.removeItem(FAVORITE_KEY)
+    } catch {
+      // Ignore storage errors.
+    }
+  }
 
   const isLoading = status === 'submitted' || status === 'streaming'
 
@@ -180,10 +286,7 @@ export function AskSlate({ games = [] }: { games?: Game[] }) {
 
   const handleSend = () => send(input)
 
-  const handleSuggestion = (q: string) => {
-    setInput(q)
-    setTimeout(() => inputRef.current?.focus(), 0)
-  }
+  const handleSuggestion = (q: string) => send(q)
 
   const handleClear = () => setMessages([])
 
@@ -222,19 +325,50 @@ export function AskSlate({ games = [] }: { games?: Game[] }) {
             Ask Ball Knowledge
           </h2>
         </div>
+        <span className="h-px flex-1 bg-border" aria-hidden="true" />
+        {editingFavorite ? (
+          <form
+            className="flex items-center gap-1"
+            onSubmit={(e) => {
+              e.preventDefault()
+              saveFavorite(new FormData(e.currentTarget).get('favorite')?.toString() ?? '')
+            }}
+          >
+            <input
+              name="favorite"
+              defaultValue={favorite}
+              autoFocus
+              maxLength={40}
+              placeholder="Team, e.g. Lakers"
+              aria-label="Favorite team"
+              className="w-32 rounded-full border border-border bg-background px-2.5 py-1 font-mono text-[10px] focus:border-primary focus:outline-none"
+            />
+            <button type="submit" className="rounded-full border border-primary/30 px-2 py-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-primary">
+              Save
+            </button>
+          </form>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setEditingFavorite(true)}
+            className="flex items-center gap-1 rounded-full border border-border px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
+            aria-label={favorite ? `Favorite team: ${favorite}. Change` : 'Set a favorite team'}
+          >
+            <Star className={`h-3 w-3 ${favorite ? 'fill-primary text-primary' : ''}`} aria-hidden="true" />
+            {favorite || 'My team'}
+          </button>
+        )}
         {hasMessages ? (
           <button
             type="button"
             onClick={handleClear}
-            className="ml-auto flex items-center gap-1 rounded-full border border-border px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive"
+            className="flex items-center gap-1 rounded-full border border-border px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive"
             aria-label="Clear conversation"
           >
             <X className="h-3 w-3" />
             Clear
           </button>
-        ) : (
-          <span className="h-px flex-1 bg-border" aria-hidden="true" />
-        )}
+        ) : null}
       </div>
 
       {/* Main panel */}
@@ -280,7 +414,7 @@ export function AskSlate({ games = [] }: { games?: Game[] }) {
               </div>
               {/* Suggested questions */}
               <div className="flex flex-wrap gap-2">
-                {suggestions.map((q) => (
+                {[...(favorite ? [`What's next for the ${favorite}?`] : []), ...suggestions].map((q) => (
                   <button
                     key={q}
                     type="button"
@@ -298,6 +432,7 @@ export function AskSlate({ games = [] }: { games?: Game[] }) {
                 const text = messageText(msg)
                 const isAssistant = msg.role === 'assistant'
                 const sources = isAssistant ? getSources(msg) : []
+                const cards = isAssistant ? getCards(msg) : []
                 const isStreamingThis = isLoading && msg.id === lastMessage?.id
                 if (isAssistant && !text && sources.length === 0) return null
 
@@ -358,6 +493,14 @@ export function AskSlate({ games = [] }: { games?: Game[] }) {
                               {text}
                             </ReactMarkdown>
                           )}
+                        </div>
+                      ) : null}
+
+                      {cards.length > 0 && !isStreamingThis ? (
+                        <div className="flex flex-wrap gap-2">
+                          {cards.map((c) => (
+                            <MiniGameCard key={c.id} card={c} />
+                          ))}
                         </div>
                       ) : null}
 

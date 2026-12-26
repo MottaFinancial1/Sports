@@ -14,7 +14,7 @@ interface SeasonWindow {
   endDay: number
 }
 
-// Tie-break order, used only when two categories are equally active.
+// Canonical list of categories; ordering is decided by activity, then POPULARITY_RANK.
 const BASE_ORDER: LeagueCategory[] = [
   "Baseball",
   "Soccer",
@@ -24,6 +24,21 @@ const BASE_ORDER: LeagueCategory[] = [
   "Golf",
   "Tennis",
 ]
+
+// Relative US audience popularity, 1 = biggest. Built from Gallup's favorite-sport
+// poll and Nielsen/ESPN/Sports Media Watch viewership rankings (NFL is the most-watched
+// US sport by a wide margin; basketball and baseball follow; soccer is rising;
+// F1, golf and tennis are strong but narrower). This is a static editorial index,
+// not a live feed; it only breaks ties between sports that are equally active.
+export const POPULARITY_RANK: Record<LeagueCategory, number> = {
+  Football: 1,
+  Basketball: 2,
+  Baseball: 3,
+  Soccer: 4,
+  Motorsport: 5,
+  Golf: 6,
+  Tennis: 7,
+}
 
 const CATEGORY_SEASONS: Record<LeagueCategory, SeasonWindow[]> = {
   // MLB regular season (late March–Sept) + playoffs/World Series (Oct–early Nov),
@@ -121,12 +136,16 @@ export function getCategorySeasonStatus(
  */
 export function getSeasonalCategoryOrder(games: Game[] = [], now: Date = new Date()): LeagueCategory[] {
   const status = new Map(BASE_ORDER.map((c) => [c, getCategorySeasonStatus(c, games, now)]))
+  // Within the same activity tier, popularity decides, nudged by how much of the
+  // board the sport owns today so a packed slate can outrank a thin one.
+  const todayCount = (c: LeagueCategory) => games.filter((g) => g.category === c && (g.isToday || g.state === "in")).length
+  const score = (c: LeagueCategory) => POPULARITY_RANK[c] - Math.min(todayCount(c), 12) * 0.25
   return [...BASE_ORDER].sort(
-    (a, b) => STATUS_RANK[status.get(a)!] - STATUS_RANK[status.get(b)!] || BASE_ORDER.indexOf(a) - BASE_ORDER.indexOf(b),
+    (a, b) => STATUS_RANK[status.get(a)!] - STATUS_RANK[status.get(b)!] || score(a) - score(b) || POPULARITY_RANK[a] - POPULARITY_RANK[b],
   )
 }
 
-/** Orders leagues within a category: live, then today, then this week, then the rest. Stable otherwise. */
+/** Orders leagues within a category: live, then today, then this week, then the rest. Stable otherwise (config order encodes league prestige). */
 export function rankLeaguesByActivity<T extends { id: string }>(leagues: T[], games: Game[]): T[] {
   const tier = (id: string) => {
     const g = games.filter((x) => x.leagueId === id)
