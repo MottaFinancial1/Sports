@@ -94,6 +94,7 @@ export interface ProbablePitcher {
 export interface Competitor {
   name: string
   shortName: string
+  abbreviation?: string // e.g. "KC", used to match short team names in chat
   logo?: string
   score?: string
   isHome: boolean
@@ -236,6 +237,7 @@ function mapCompetitor(c: EspnCompetitor): Competitor {
   return {
     name: team?.displayName ?? athlete?.displayName ?? "TBD",
     shortName: team?.shortDisplayName ?? team?.abbreviation ?? athlete?.shortName ?? "TBD",
+    abbreviation: team?.abbreviation,
     logo: team?.logo ?? athlete?.flag?.href,
     score: c.score,
     isHome: c.homeAway === "home",
