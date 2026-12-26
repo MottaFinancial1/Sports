@@ -617,7 +617,7 @@ export async function getEspnInjuries(league: EspnLeagueKey, team?: string): Pro
         .map((i) => `  - ${i.athlete?.displayName ?? 'Player'}${i.athlete?.position?.abbreviation ? ` (${i.athlete.position.abbreviation})` : ''}: ${i.status}${i.shortComment ? ` — ${i.shortComment.slice(0, 140)}` : ''}`)
       return `${t.displayName}:\n${rows.join('\n') || '  - No players listed as out or questionable'}`
     })
-    .join('\n')}`
+    .join('\n')}\nNote: the ESPN feed only lists players with an injury designation. A player missing from this list is "not listed", which does NOT confirm they are healthy; say "no injury listing found" and never "he is not injured".`
 }
 
 type EspnOddsScoreboard = {
@@ -657,4 +657,178 @@ export async function getWikipediaSummary(topic: string): Promise<string> {
   const s = await fetchJson<WikipediaSummary>(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(page.key)}`, 86_400)
   if (!s.extract) return `No Wikipedia summary available for "${topic}".`
   return `${s.title}${s.description ? ` (${s.description})` : ''} — Wikipedia:\n${s.extract.slice(0, 900)}\n${s.content_urls?.desktop?.page ?? ''}`
+}
+
+// ---------------------------------------------------------------------------
+// News, motorsport and weather (all keyless)
+//   - ESPN news API        -> headlines for every league ESPN covers (incl. UFC, PGA, F1, tennis)
+//   - Google News RSS      -> breaking news, trades and rumors across outlets (ESPN, Yahoo, AP, ...)
+//   - Jolpica (Ergast API) -> official F1 standings, schedule and results
+//   - Open-Meteo           -> forecasts for game-day weather
+// ---------------------------------------------------------------------------
+
+export const ESPN_NEWS_PATHS = {
+  ...ESPN_LEAGUE_PATHS,
+  mlb: 'baseball/mlb',
+  ufc: 'mma/ufc',
+  pga: 'golf/pga',
+  f1: 'racing/f1',
+  atp: 'tennis/atp',
+  wta: 'tennis/wta',
+} as const
+export type EspnNewsKey = keyof typeof ESPN_NEWS_PATHS
+export const ESPN_NEWS_KEYS = Object.keys(ESPN_NEWS_PATHS) as [EspnNewsKey, ...EspnNewsKey[]]
+
+function ageLabel(iso: string | undefined, now = new Date()): string {
+  const t = iso ? new Date(iso).getTime() : NaN
+  if (Number.isNaN(t)) return 'recent'
+  const mins = Math.max(0, Math.round((now.getTime() - t) / 60_000))
+  if (mins < 60) return `${mins}m ago`
+  if (mins < 60 * 48) return `${Math.round(mins / 60)}h ago`
+  return `${Math.round(mins / 1440)}d ago`
+}
+
+export async function getEspnNews(league: EspnNewsKey, query?: string, limit = 6): Promise<string> {
+  const data = await fetchJson<{ articles?: { headline?: string; description?: string; published?: string; links?: { web?: { href?: string } } }[] }>(
+    `https://site.api.espn.com/apis/site/v2/sports/${ESPN_NEWS_PATHS[league]}/news?limit=40`,
+    300,
+  )
+  const tokens = (query ?? '').toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length > 2)
+  const all = data.articles ?? []
+  const matched = tokens.length ? all.filter((a) => tokens.some((t) => `${a.headline} ${a.description}`.toLowerCase().includes(t))) : all
+  const rows = (matched.length ? matched : all).slice(0, limit)
+  if (rows.length === 0) return `No ESPN ${league.toUpperCase()} headlines available right now.`
+  const note = tokens.length && !matched.length ? ` (nothing specific to "${query}"; showing top league headlines)` : ''
+  const headlines = `ESPN ${league.toUpperCase()} news${note}:\n${rows
+    .map((a) => `- ${a.headline} (${ageLabel(a.published)}): ${(a.description ?? '').slice(0, 200)} ${a.links?.web?.href ?? ''}`)
+    .join('\n')}`
+  if (!['ufc', 'pga', 'f1', 'atp', 'wta'].includes(league)) return headlines
+
+  // Event-based sports have no team schedule, so surface the event calendar from the scoreboard.
+  try {
+    const board = await fetchJson<{ events?: { name?: string; shortName?: string; date: string; status?: { type?: { description?: string } } }[] }>(
+      `https://site.api.espn.com/apis/site/v2/sports/${ESPN_NEWS_PATHS[league]}/scoreboard`,
+      600,
+    )
+    const events = (board.events ?? []).slice(0, 5)
+    if (events.length === 0) return `${headlines}\n\nESPN's ${league.toUpperCase()} scoreboard currently lists no events. That does not prove none are scheduled; say you could not confirm one.`
+    return `${headlines}\n\nESPN ${league.toUpperCase()} event calendar:\n${events
+      .map((e) => `- ${e.name ?? e.shortName} — ${new Date(e.date).toISOString().slice(0, 10)} (${e.status?.type?.description ?? 'scheduled'})`)
+      .join('\n')}`
+  } catch {
+    return headlines
+  }
+}
+
+const decodeXml = (s: string) =>
+  s
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+
+export async function getGoogleNews(query: string, recency: 'day' | 'week' | 'month' | 'any' = 'week', limit = 8): Promise<string> {
+  const window = recency === 'any' ? '' : ` when:${recency === 'day' ? '1d' : recency === 'week' ? '7d' : '30d'}`
+  const xml = await fetchText(
+    `https://news.google.com/rss/search?q=${encodeURIComponent(query + window)}&hl=en-US&gl=US&ceid=US:en`,
+    300,
+  )
+  const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].map((m) => {
+    const pick = (tag: string) => decodeXml(m[1].match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`))?.[1] ?? '').trim()
+    const title = pick('title')
+    const source = pick('source')
+    return { title: source && title.endsWith(` - ${source}`) ? title.slice(0, -(source.length + 3)) : title, source: source || 'Google News', published: pick('pubDate'), link: pick('link') }
+  })
+  if (items.length === 0) return `No news found for "${query}" in that window.`
+  return `Google News results for "${query}" (headlines only, newest first; each is attributed to its publisher):\n${items
+    .slice(0, limit)
+    .map((i) => `- [${i.source}] ${i.title} (${ageLabel(i.published)}) ${i.link}`)
+    .join('\n')}\nNote: these are published headlines only. If none address the question, say "I did not find reporting on this", never "there are no rumors" or "it is not happening".`
+}
+
+type JolpicaTable = {
+  MRData?: {
+    StandingsTable?: {
+      season?: string
+      StandingsLists?: {
+        round?: string
+        DriverStandings?: { position: string; points: string; wins: string; Driver: { givenName: string; familyName: string }; Constructors?: { name: string }[] }[]
+        ConstructorStandings?: { position: string; points: string; wins: string; Constructor: { name: string } }[]
+      }[]
+    }
+    RaceTable?: {
+      season?: string
+      Races?: {
+        round: string
+        raceName: string
+        date: string
+        time?: string
+        Circuit: { circuitName: string; Location: { locality: string; country: string } }
+        Results?: { position: string; points: string; Driver: { givenName: string; familyName: string }; Constructor: { name: string }; Time?: { time: string }; status: string }[]
+      }[]
+    }
+  }
+}
+
+export async function getF1Data(kind: 'drivers' | 'constructors' | 'next_race' | 'last_race'): Promise<string> {
+  const base = 'https://api.jolpi.ca/ergast/f1/current'
+  if (kind === 'drivers' || kind === 'constructors') {
+    const d = await fetchJson<JolpicaTable>(`${base}/${kind === 'drivers' ? 'driverstandings' : 'constructorstandings'}.json`, 900)
+    const table = d.MRData?.StandingsTable
+    const list = table?.StandingsLists?.[0]
+    const header = `F1 ${table?.season ?? ''} ${kind} championship after round ${list?.round ?? '?'} (Jolpica/Ergast official timing data):`
+    if (kind === 'drivers') {
+      const rows = (list?.DriverStandings ?? []).slice(0, 10).map((r) => `${r.position}. ${r.Driver.givenName} ${r.Driver.familyName} (${r.Constructors?.[0]?.name ?? '?'}) — ${r.points} pts, ${r.wins} wins`)
+      return rows.length ? `${header}\n${rows.join('\n')}` : 'No F1 driver standings available.'
+    }
+    const rows = (list?.ConstructorStandings ?? []).slice(0, 10).map((r) => `${r.position}. ${r.Constructor.name} — ${r.points} pts, ${r.wins} wins`)
+    return rows.length ? `${header}\n${rows.join('\n')}` : 'No F1 constructor standings available.'
+  }
+  if (kind === 'next_race') {
+    const d = await fetchJson<JolpicaTable>(`${base}/next.json`, 900)
+    const race = d.MRData?.RaceTable?.Races?.[0]
+    if (!race) return 'No upcoming F1 race on the calendar (the season may be over). Say the season is complete or between seasons.'
+    return `Next F1 race (Jolpica/Ergast): ${race.raceName}, round ${race.round}, ${race.Circuit.circuitName}, ${race.Circuit.Location.locality}, ${race.Circuit.Location.country}, ${race.date}${race.time ? ` ${race.time}` : ''}.`
+  }
+  const d = await fetchJson<JolpicaTable>(`${base}/last/results.json`, 900)
+  const race = d.MRData?.RaceTable?.Races?.[0]
+  if (!race?.Results) return 'No F1 race results available.'
+  return `Last F1 race: ${race.raceName} (round ${race.round}, ${race.date}, ${race.Circuit.circuitName}) — Jolpica/Ergast:\n${race.Results.slice(0, 10)
+    .map((r) => `${r.position}. ${r.Driver.givenName} ${r.Driver.familyName} (${r.Constructor.name}) ${r.Time?.time ?? r.status}, ${r.points} pts`)
+    .join('\n')}`
+}
+
+const WEATHER_CODES: Record<number, string> = {
+  0: 'clear', 1: 'mostly clear', 2: 'partly cloudy', 3: 'overcast', 45: 'fog', 48: 'freezing fog',
+  51: 'light drizzle', 53: 'drizzle', 55: 'heavy drizzle', 61: 'light rain', 63: 'rain', 65: 'heavy rain',
+  66: 'freezing rain', 67: 'heavy freezing rain', 71: 'light snow', 73: 'snow', 75: 'heavy snow', 77: 'snow grains',
+  80: 'rain showers', 81: 'heavy showers', 82: 'violent showers', 85: 'snow showers', 86: 'heavy snow showers',
+  95: 'thunderstorms', 96: 'thunderstorms with hail', 99: 'severe thunderstorms with hail',
+}
+
+export async function getGameWeather(location: string, date?: string): Promise<string> {
+  const geo = await fetchJson<{ results?: { name: string; admin1?: string; country_code?: string; latitude: number; longitude: number }[] }>(
+    `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(location)}&count=1`,
+    86_400,
+  )
+  const place = geo.results?.[0]
+  if (!place) return `Could not find a location called "${location}". Try the city name instead of the stadium name.`
+  const w = await fetchJson<{
+    timezone_abbreviation?: string
+    hourly?: { time: string[]; temperature_2m: number[]; apparent_temperature: number[]; precipitation_probability: number[]; wind_speed_10m: number[]; weather_code: number[] }
+  }>(
+    `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&hourly=temperature_2m,apparent_temperature,precipitation_probability,wind_speed_10m,weather_code&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto&forecast_days=10`,
+    1800,
+  )
+  const h = w.hourly
+  if (!h) return `No forecast available for ${place.name}.`
+  const day = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : h.time[0].slice(0, 10)
+  const rows = h.time
+    .map((t, i) => ({ t, i }))
+    .filter(({ t }) => t.startsWith(day) && Number(t.slice(11, 13)) % 3 === 0 && Number(t.slice(11, 13)) >= 9)
+    .map(({ t, i }) => `${t.slice(11, 16)}: ${Math.round(h.temperature_2m[i])}F (feels ${Math.round(h.apparent_temperature[i])}F), ${WEATHER_CODES[h.weather_code[i]] ?? 'mixed'}, ${h.precipitation_probability[i]}% precip, wind ${Math.round(h.wind_speed_10m[i])} mph`)
+  if (rows.length === 0) return `No forecast for ${day} at ${place.name} (forecasts cover about 10 days ahead).`
+  return `Forecast for ${place.name}${place.admin1 ? `, ${place.admin1}` : ''} on ${day}, local time (Open-Meteo; note that outdoor-stadium conditions apply, domes and roofs are not accounted for):\n${rows.join('\n')}`
 }

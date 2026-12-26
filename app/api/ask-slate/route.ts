@@ -5,10 +5,15 @@ import { getGameVibe } from '@/lib/game-vibe'
 import { describeSeasonalContext, getSeasonalCategoryOrder } from '@/lib/season'
 import {
   ESPN_LEAGUE_KEYS,
+  ESPN_NEWS_KEYS,
   getEspnInjuries,
+  getEspnNews,
   getEspnOdds,
   getEspnRankings,
   getEspnStandings,
+  getF1Data,
+  getGameWeather,
+  getGoogleNews,
   getMlbStandings,
   getNflTeamEpa,
   getNhlData,
@@ -451,6 +456,54 @@ export async function POST(req: Request) {
         },
       }),
 
+      news: tool({
+        description:
+          'Latest headlines straight from ESPN for one league (nfl, nba, mlb, nhl, epl, ufc, pga, f1, atp, wta, ncaaf, ncaam, and more), optionally filtered to a team or player. Use first for "what is the latest on X", injuries news, trades, and UFC/golf/tennis/F1 storylines. For breaking rumors across outlets, use webSearch.',
+        inputSchema: z.object({
+          league: z.enum(ESPN_NEWS_KEYS),
+          query: z.string().optional().describe('Team or player to filter by, e.g. "Durant" or "Lakers"'),
+        }),
+        execute: async ({ league, query }) => {
+          try {
+            return await cachedTool(`news:${league}:${(query ?? '').toLowerCase()}`, () => getEspnNews(league, query))
+          } catch (error) {
+            console.error('[Ask Slate] news failed:', error)
+            return `I could not verify ${league.toUpperCase()} headlines right now. Say so plainly and do not invent news.`
+          }
+        },
+      }),
+
+      f1: tool({
+        description:
+          'Official Formula 1 data (Jolpica/Ergast): driver standings, constructor standings, the next race, or the last race result. Use for any F1 championship, calendar or results question.',
+        inputSchema: z.object({ kind: z.enum(['drivers', 'constructors', 'next_race', 'last_race']) }),
+        execute: async ({ kind }) => {
+          try {
+            return await cachedTool(`f1:${kind}`, () => getF1Data(kind))
+          } catch (error) {
+            console.error('[Ask Slate] f1 failed:', error)
+            return 'I could not verify Formula 1 data right now. Say so plainly and do not guess standings or results.'
+          }
+        },
+      }),
+
+      weather: tool({
+        description:
+          'Hourly forecast for a game location (Open-Meteo), up to about 10 days ahead. Pass the CITY (e.g. "Kansas City"), not the stadium, and the game date as YYYY-MM-DD in local time. Use for "weather at the game", wind, rain or snow questions. Say whether the stadium is open-air or a dome from your own knowledge.',
+        inputSchema: z.object({
+          city: z.string().describe('City of the venue, e.g. "Green Bay"'),
+          date: z.string().optional().describe('Game date YYYY-MM-DD (local). Defaults to today.'),
+        }),
+        execute: async ({ city, date }) => {
+          try {
+            return await cachedTool(`weather:${city.toLowerCase()}:${date ?? ''}`, () => getGameWeather(city, date))
+          } catch (error) {
+            console.error('[Ask Slate] weather failed:', error)
+            return `I could not verify the forecast for ${city} right now. Say so plainly and do not guess the weather.`
+          }
+        },
+      }),
+
       webSearch: tool({
         description:
           'Search live sports platforms, major news outlets, and social platforms (X/Twitter, Reddit) for real-time news, stats, injury reports, trades, rumors, standings, and analysis. Use for anything beyond today\'s schedule. Pick a scope: "all" (default, sports + news + social), "sports", "news", "social" (X/Reddit buzz & insider reports), or "open" (unrestricted whole-web search). Use "social" or "open" for breaking rumors and insider chatter.',
@@ -523,13 +576,21 @@ export async function POST(req: Request) {
 
           const unverifiedFallback = `I could not verify that detail right now, so don't state it as confirmed. Tell the user plainly that you couldn't verify "${query}" at the moment, and do not mention a search outage, an error, or any tooling problem. Still answer everything you can from the live schedule and score context in your instructions (matchups, times, scores, broadcasts, venues, game vibe) and from your own general knowledge, labeling anything that may have changed recently as unconfirmed. Today's date: ${formatEasternDate(now)}.`
 
-          const apiKey = process.env.BRAVE_SEARCH_API_KEY
-          if (!apiKey) {
-            console.error(
-              '[Ask Slate] BRAVE_SEARCH_API_KEY is not set. Add it to the Vercel project environment variables; web search is being skipped.',
-            )
-            return unverifiedFallback
+          // Keyless fallback: Google News RSS aggregates ESPN, Yahoo, AP, The Athletic and
+          // others, so the tool still returns attributed headlines without a Brave key.
+          const newsFallback = async () => {
+            try {
+              const headlines = await getGoogleNews(query, recency ?? 'week')
+              const socialNote = scope === 'social' ? '\nX/Twitter and Reddit posts are not searchable right now; these are published news reports, so do not present them as tweets or insider posts.' : ''
+              return `${headlines}${socialNote}`
+            } catch (error) {
+              console.error('[Ask Slate] news fallback failed:', error)
+              return unverifiedFallback
+            }
           }
+
+          const apiKey = process.env.BRAVE_SEARCH_API_KEY
+          if (!apiKey) return newsFallback()
 
           type BraveResponse = {
             web?: {
@@ -559,7 +620,7 @@ export async function POST(req: Request) {
                 console.error(
                   `[Ask Slate] Brave search retry (no site filter, no freshness) failed with status ${res.status}: ${await res.text().catch(() => '<unreadable body>')}`,
                 )
-                return unverifiedFallback
+                return newsFallback()
               }
             }
 
@@ -567,7 +628,8 @@ export async function POST(req: Request) {
 
             const results = data.web?.results ?? []
             if (results.length === 0) {
-              return `No results found for "${query}" across ${scopeLabel}.`
+              const fallback = await newsFallback()
+              return fallback === unverifiedFallback ? `No results found for "${query}" across ${scopeLabel}.` : fallback
             }
 
             return results
@@ -579,7 +641,7 @@ export async function POST(req: Request) {
               .join('\n\n')
           } catch (error) {
             console.error('[Ask Slate] Brave search request threw:', error)
-            return unverifiedFallback
+            return newsFallback()
           }
         },
       }),
@@ -612,6 +674,9 @@ You have access to:
    - injuries: ESPN injury reports for NFL, NBA, NHL, college and WNBA
    - bettingLines: posted spreads, totals and moneylines (informational only)
    - background: Wikipedia summaries for history and career context
+   - news: ESPN headlines for any league including UFC, PGA, F1 and tennis
+   - f1: official Formula 1 standings, next race and last result (Jolpica/Ergast)
+   - weather: Open-Meteo hourly forecast for a game city and date
 3. Real-time web search (webSearch tool) spanning:
    - Live sports platforms: ESPN, The Athletic, league sites (MLB/NFL/NBA/NHL/F1/PGA/ATP/WTA/Premier League/UEFA/MLS), broadcasters (Fox Sports, Sky Sports, TSN, Sportsnet, BBC, Yahoo, The Score), and reference/analytics sites (Pro/Baseball/Basketball Reference, FiveThirtyEight, RotoWire, Spotrac)
    - Major news outlets: AP, Reuters, NYT, Washington Post, The Guardian, Bloomberg, USA Today
@@ -619,6 +684,9 @@ You have access to:
 
 Rules:
 - Be direct, fast, and specific. No fluff.
+- SOURCING HONESTY: only name a source (ESPN, FIFA, MLB Stats API, etc.) when a tool in this conversation actually returned that data. Facts from your own memory (history, rules, past seasons) are labeled "from general knowledge" and are never attributed to an outlet. Never add predictions or reassurance the data did not state (for example, do not say a player is "expected to play" when the injury feed only shows no listing). Never say a person is unavailable, retired, or a rumor is false because a search returned nothing.
+- Pick the right tool before answering from memory: UFC, golf, tennis and any "latest on X" question → news; F1 → f1; game-day weather → weather (use the city and local date from the schedule); trade rumors and breaking stories → webSearch with recency "day" or "week". Only fall back to general knowledge when those tools return nothing, and say so.
+- Opinion questions ("greatest of all time", "who wins") get a short, committed take with the two or three strongest arguments, not a survey of every view.
 - For schedule/score questions → use searchSchedule or findNextGame.
 - For player stat lines and "how is X playing" → use playerStats first. For MLB advanced metrics and over/underperformance (xwOBA, barrels, exit velocity, sprint speed) → statcastLeaderboard or playerStats. For NFL efficiency/EPA → nflTeamAnalytics or playerStats. For NHL standings/leaders → nhlData. Cite the source (ESPN, MLB Stats API, Baseball Savant, nflverse, NHL) and the season of the numbers.
 - For tables, standings and playoff pictures → standings (or rankings for college polls). For "who is out"/injury questions → injuries before webSearch. For spreads, totals and "who is favored" → bettingLines; present lines as sportsbook-posted information, not advice or predictions. For history, career arcs and rivalries → background.
