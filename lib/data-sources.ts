@@ -1,0 +1,489 @@
+// Free, keyless sports data sources used by the Ask Ball Knowledge tools:
+//   - ESPN site/common APIs   -> player resolution + per-league season stats
+//   - MLB Stats API           -> official MLB player season lines
+//   - Baseball Savant (CSV)   -> Statcast percentiles, expected stats, leaderboards
+//   - nflverse (GitHub CSV)   -> NFL player stats and team EPA (nflfastR lineage)
+//   - NHL web API             -> standings and skater leaders
+// FanGraphs sits behind a Cloudflare challenge for server requests, so it is
+// reached through the web search tool (fangraphs.com) rather than called directly.
+
+const USER_AGENT = 'Mozilla/5.0 (compatible; BallKnowledge/1.0)'
+const REQUEST_TIMEOUT_MS = 15_000
+
+type CacheEntry = { expires: number; value: string }
+const textCache = new Map<string, CacheEntry>()
+
+async function fetchText(url: string, ttlSeconds = 1800): Promise<string> {
+  const cached = textCache.get(url)
+  if (cached && cached.expires > Date.now()) return cached.value
+
+  const res = await fetch(url, {
+    headers: { 'User-Agent': USER_AGENT, Accept: '*/*' },
+    cache: 'no-store',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  })
+  if (!res.ok) throw new Error(`${url} responded ${res.status}`)
+  const value = await res.text()
+  textCache.set(url, { value, expires: Date.now() + ttlSeconds * 1000 })
+  return value
+}
+
+async function fetchJson<T>(url: string, ttlSeconds = 600): Promise<T> {
+  return JSON.parse(await fetchText(url, ttlSeconds)) as T
+}
+
+type CsvRow = Record<string, string>
+
+function parseCsv(text: string): CsvRow[] {
+  const rows: string[][] = []
+  let field = ''
+  let row: string[] = []
+  let inQuotes = false
+  const src = text.replace(/^\uFEFF/, '')
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]
+    if (inQuotes) {
+      if (ch === '"' && src[i + 1] === '"') {
+        field += '"'
+        i++
+      } else if (ch === '"') {
+        inQuotes = false
+      } else {
+        field += ch
+      }
+    } else if (ch === '"') {
+      inQuotes = true
+    } else if (ch === ',') {
+      row.push(field)
+      field = ''
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && src[i + 1] === '\n') i++
+      row.push(field)
+      field = ''
+      if (row.length > 1 || row[0] !== '') rows.push(row)
+      row = []
+    } else {
+      field += ch
+    }
+  }
+  if (field !== '' || row.length > 0) {
+    row.push(field)
+    rows.push(row)
+  }
+
+  const [header, ...body] = rows
+  if (!header) return []
+  return body.map((r) => Object.fromEntries(header.map((h, i) => [h.trim(), (r[i] ?? '').trim()])))
+}
+
+async function fetchCsv(url: string, ttlSeconds = 3600): Promise<CsvRow[]> {
+  return parseCsv(await fetchText(url, ttlSeconds))
+}
+
+function fmt(value: string | number | null | undefined): string {
+  if (value === null || value === undefined || value === '') return '-'
+  const n = typeof value === 'number' ? value : Number(value)
+  if (Number.isNaN(n)) return String(value)
+  return Number.isInteger(n) ? String(n) : String(Math.round(n * 1000) / 1000)
+}
+
+function line(row: CsvRow, columns: string[]): string {
+  return columns
+    .filter((c) => row[c] !== undefined && row[c] !== '')
+    .map((c) => `${c}=${fmt(row[c])}`)
+    .join(', ')
+}
+
+function normalize(name: string): string {
+  return name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z\s]/g, '')
+    .trim()
+}
+
+function currentYear(now = new Date()): number {
+  return now.getFullYear()
+}
+
+// The NFL season spans two calendar years: Jan/Feb still belong to the prior season.
+function currentNflSeason(now = new Date()): number {
+  return now.getMonth() >= 2 ? now.getFullYear() : now.getFullYear() - 1
+}
+
+// ---------------------------------------------------------------------------
+// MLB: official stats + Baseball Savant
+// ---------------------------------------------------------------------------
+
+const SAVANT = 'https://baseballsavant.mlb.com/leaderboard'
+
+type MlbSearchResponse = {
+  people?: { id: number; fullName: string; primaryPosition?: { abbreviation?: string; type?: string }; currentTeam?: { name?: string } }[]
+}
+
+type MlbStatsResponse = {
+  stats?: { splits?: { stat?: Record<string, string | number> }[] }[]
+}
+
+const MLB_HITTING_FIELDS = ['gamesPlayed', 'avg', 'obp', 'slg', 'ops', 'homeRuns', 'rbi', 'runs', 'hits', 'doubles', 'baseOnBalls', 'strikeOuts', 'stolenBases']
+const MLB_PITCHING_FIELDS = ['gamesPlayed', 'gamesStarted', 'wins', 'losses', 'saves', 'era', 'whip', 'inningsPitched', 'strikeOuts', 'baseOnBalls', 'homeRuns', 'strikeoutsPer9Inn']
+
+function pickFields(stat: Record<string, string | number>, fields: string[]): string {
+  return fields
+    .filter((f) => stat[f] !== undefined && stat[f] !== '')
+    .map((f) => `${f}=${stat[f]}`)
+    .join(', ')
+}
+
+async function savantPlayerRow(file: string, query: string, id: string, role: 'batter' | 'pitcher', year: number): Promise<CsvRow | undefined> {
+  const rows = await fetchCsv(`${SAVANT}/${file}?type=${role}&year=${year}&${query}csv=true`, 3600)
+  return rows.find((r) => r.player_id === id)
+}
+
+export async function getMlbPlayerProfile(name: string, now = new Date()): Promise<string | null> {
+  const search = await fetchJson<MlbSearchResponse>(
+    `https://statsapi.mlb.com/api/v1/people/search?names=${encodeURIComponent(name)}`,
+  )
+  const person = search.people?.[0]
+  if (!person) return null
+
+  const isPitcher = person.primaryPosition?.type === 'Pitcher'
+  const role = isPitcher ? 'pitcher' : 'batter'
+  const group = isPitcher ? 'pitching' : 'hitting'
+  const year = currentYear(now)
+  const parts: string[] = [
+    `${person.fullName} (${person.primaryPosition?.abbreviation ?? '?'}, ${person.currentTeam?.name ?? 'team unknown'}) — MLB Stats API / Baseball Savant`,
+  ]
+
+  // Use the latest season that actually has data (covers the offseason).
+  let seasonUsed = year
+  let statLine = ''
+  for (const season of [year, year - 1]) {
+    const stats = await fetchJson<MlbStatsResponse>(
+      `https://statsapi.mlb.com/api/v1/people/${person.id}/stats?stats=season&group=${group}&season=${season}`,
+    )
+    const stat = stats.stats?.[0]?.splits?.[0]?.stat
+    if (stat) {
+      statLine = pickFields(stat, isPitcher ? MLB_PITCHING_FIELDS : MLB_HITTING_FIELDS)
+      seasonUsed = season
+      break
+    }
+  }
+  if (statLine) parts.push(`${seasonUsed} season (${group}): ${statLine}`)
+
+  const id = String(person.id)
+  const [expected, percentiles] = await Promise.all([
+    savantPlayerRow('expected_statistics', 'min=1&', id, role, seasonUsed).catch(() => undefined),
+    savantPlayerRow('percentile-rankings', '', id, role, seasonUsed).catch(() => undefined),
+  ])
+
+  if (expected) {
+    parts.push(
+      `Savant expected stats (${seasonUsed}): ${line(
+        expected,
+        isPitcher
+          ? ['ba', 'est_ba', 'slg', 'est_slg', 'woba', 'est_woba', 'era', 'xera']
+          : ['ba', 'est_ba', 'slg', 'est_slg', 'woba', 'est_woba'],
+      )}`,
+    )
+  }
+  if (percentiles) {
+    const skip = new Set(['player_name', 'player_id', 'year'])
+    const pcts = Object.entries(percentiles)
+      .filter(([k, v]) => !skip.has(k) && v !== '')
+      .map(([k, v]) => `${k}=${v}`)
+    if (pcts.length) parts.push(`Savant percentile ranks, 0-100 where 100 is best (${seasonUsed}): ${pcts.join(', ')}`)
+  }
+
+  return parts.join('\n')
+}
+
+const STATCAST_BOARDS = {
+  expected: {
+    batter: { file: 'expected_statistics', extra: 'min=q&', columns: ['pa', 'ba', 'est_ba', 'slg', 'est_slg', 'woba', 'est_woba', 'est_woba_minus_woba_diff'], defaultSort: 'est_woba' },
+    pitcher: { file: 'expected_statistics', extra: 'min=q&', columns: ['pa', 'era', 'xera', 'era_minus_xera_diff', 'woba', 'est_woba'], defaultSort: 'xera' },
+  },
+  batted_ball: {
+    batter: { file: 'statcast', extra: 'abs=50&min=q&', columns: ['attempts', 'avg_hit_speed', 'max_hit_speed', 'ev95percent', 'brl_percent', 'avg_hr_distance'], defaultSort: 'avg_hit_speed' },
+    pitcher: { file: 'statcast', extra: 'abs=50&min=q&', columns: ['attempts', 'avg_hit_speed', 'max_hit_speed', 'ev95percent', 'brl_percent'], defaultSort: 'avg_hit_speed' },
+  },
+  sprint_speed: {
+    batter: { file: 'sprint_speed', extra: 'min=10&', columns: ['team', 'position', 'competitive_runs', 'bolts', 'hp_to_1b', 'sprint_speed'], defaultSort: 'sprint_speed' },
+    pitcher: { file: 'sprint_speed', extra: 'min=10&', columns: ['team', 'position', 'competitive_runs', 'bolts', 'hp_to_1b', 'sprint_speed'], defaultSort: 'sprint_speed' },
+  },
+} as const
+
+export type StatcastBoard = keyof typeof STATCAST_BOARDS
+
+export async function getStatcastLeaderboard(args: {
+  board: StatcastBoard
+  role: 'batter' | 'pitcher'
+  sortBy?: string
+  ascending?: boolean
+  limit?: number
+  now?: Date
+}): Promise<string> {
+  const { board, role, ascending = false, now = new Date() } = args
+  const limit = Math.min(Math.max(args.limit ?? 10, 1), 20)
+  const config = STATCAST_BOARDS[board][role]
+  const year = currentYear(now)
+
+  let rows: CsvRow[] = []
+  let yearUsed = year
+  for (const y of [year, year - 1]) {
+    rows = await fetchCsv(`${SAVANT}/${config.file}?type=${role}&year=${y}&${config.extra}csv=true`, 3600)
+    if (rows.length > 0) {
+      yearUsed = y
+      break
+    }
+  }
+  if (rows.length === 0) return `Baseball Savant has no ${board} leaderboard data to show right now.`
+
+  const sortKey = args.sortBy && args.sortBy in rows[0] ? args.sortBy : config.defaultSort
+  // For pitchers, xERA and similar rate stats are better when lower unless the caller overrides.
+  const lowerIsBetter = role === 'pitcher' && ['xera', 'era', 'est_woba', 'woba'].includes(sortKey)
+  const direction = (ascending ? 1 : -1) * (lowerIsBetter && args.ascending === undefined ? -1 : 1)
+
+  const nameColumn = 'last_name, first_name'
+  const sorted = rows
+    .filter((r) => r[sortKey] !== undefined && r[sortKey] !== '' && !Number.isNaN(Number(r[sortKey])))
+    .sort((a, b) => (Number(a[sortKey]) - Number(b[sortKey])) * direction)
+    .slice(0, limit)
+
+  const body = sorted.map((r, i) => `${i + 1}. ${r[nameColumn] ?? r.player_name ?? r.player_id}: ${line(r, [...config.columns])}`).join('\n')
+  const order = direction === 1 ? 'lowest' : 'highest'
+  return `Baseball Savant ${board.replace('_', ' ')} leaderboard, ${role}s, ${yearUsed} (qualified), ${order} ${sortKey} first:\n${body}`
+}
+
+// ---------------------------------------------------------------------------
+// NFL: nflverse player stats and team EPA
+// ---------------------------------------------------------------------------
+
+const NFLVERSE = 'https://github.com/nflverse/nflverse-data/releases/download'
+
+const NFL_STAT_COLUMNS: Record<string, string[]> = {
+  QB: ['games', 'completions', 'attempts', 'passing_yards', 'passing_tds', 'passing_interceptions', 'sacks_suffered', 'passing_epa', 'passing_cpoe', 'carries', 'rushing_yards', 'rushing_tds', 'fantasy_points_ppr'],
+  RB: ['games', 'carries', 'rushing_yards', 'rushing_tds', 'rushing_epa', 'targets', 'receptions', 'receiving_yards', 'receiving_tds', 'fantasy_points_ppr'],
+  REC: ['games', 'targets', 'receptions', 'receiving_yards', 'receiving_tds', 'receiving_epa', 'target_share', 'air_yards_share', 'wopr', 'fantasy_points_ppr'],
+  DEF: ['games', 'def_tackles_solo', 'def_tackles_with_assist', 'def_tackles_for_loss', 'def_sacks', 'def_qb_hits', 'def_interceptions', 'def_pass_defended', 'def_fumbles_forced'],
+  K: ['games', 'fg_made', 'fg_att', 'fg_pct', 'fg_long', 'pat_made', 'pat_att'],
+}
+
+function nflColumnsFor(position: string): string[] {
+  if (position === 'QB') return NFL_STAT_COLUMNS.QB
+  if (position === 'RB' || position === 'FB') return NFL_STAT_COLUMNS.RB
+  if (['WR', 'TE'].includes(position)) return NFL_STAT_COLUMNS.REC
+  if (['K', 'P'].includes(position)) return NFL_STAT_COLUMNS.K
+  return NFL_STAT_COLUMNS.DEF
+}
+
+export async function getNflPlayerStats(name: string, now = new Date()): Promise<string | null> {
+  const wanted = normalize(name)
+  if (!wanted) return null
+
+  for (const season of [currentNflSeason(now), currentNflSeason(now) - 1]) {
+    let rows: CsvRow[]
+    try {
+      rows = await fetchCsv(`${NFLVERSE}/stats_player/stats_player_reg_${season}.csv`, 3600)
+    } catch {
+      continue
+    }
+    const match =
+      rows.find((r) => normalize(r.player_display_name ?? '') === wanted) ??
+      rows.find((r) => normalize(r.player_display_name ?? '').includes(wanted))
+    if (match) {
+      return `${match.player_display_name} (${match.position}, ${match.recent_team}) — nflverse ${season} regular season: ${line(match, nflColumnsFor(match.position))}`
+    }
+  }
+  return null
+}
+
+export async function getNflTeamEpa(args: { team?: string; now?: Date }): Promise<string> {
+  const season = currentNflSeason(args.now)
+  let rows: CsvRow[] = []
+  let seasonUsed = season
+  for (const s of [season, season - 1]) {
+    try {
+      rows = (await fetchCsv(`${NFLVERSE}/stats_team/stats_team_week_${s}.csv`, 3600)).filter((r) => r.season_type === 'REG')
+    } catch {
+      rows = []
+    }
+    if (rows.length > 0) {
+      seasonUsed = s
+      break
+    }
+  }
+  if (rows.length === 0) return 'nflverse team EPA data is not available to show right now.'
+
+  type Tally = { games: number; passOff: number; rushOff: number; epaAllowed: number }
+  const teams = new Map<string, Tally>()
+  const tally = (team: string): Tally => {
+    let t = teams.get(team)
+    if (!t) {
+      t = { games: 0, passOff: 0, rushOff: 0, epaAllowed: 0 }
+      teams.set(team, t)
+    }
+    return t
+  }
+
+  for (const r of rows) {
+    const passEpa = Number(r.passing_epa) || 0
+    const rushEpa = Number(r.rushing_epa) || 0
+    const own = tally(r.team)
+    own.games += 1
+    own.passOff += passEpa
+    own.rushOff += rushEpa
+    // Whatever this offense produced is EPA the opponent's defense allowed.
+    if (r.opponent_team) tally(r.opponent_team).epaAllowed += passEpa + rushEpa
+  }
+
+  const table = [...teams.entries()]
+    .map(([team, t]) => ({
+      team,
+      games: t.games,
+      offEpaPerGame: (t.passOff + t.rushOff) / t.games,
+      passEpaPerGame: t.passOff / t.games,
+      rushEpaPerGame: t.rushOff / t.games,
+      defEpaAllowedPerGame: t.epaAllowed / t.games,
+    }))
+    .sort((a, b) => b.offEpaPerGame - a.offEpaPerGame)
+    .map((t, i) => ({ ...t, offRank: i + 1 }))
+
+  const defRank = new Map([...table].sort((a, b) => a.defEpaAllowedPerGame - b.defEpaAllowedPerGame).map((t, i) => [t.team, i + 1]))
+  const row = (t: (typeof table)[number]) =>
+    `${t.team}: off EPA/g ${fmt(t.offEpaPerGame)} (#${t.offRank}; pass ${fmt(t.passEpaPerGame)}, rush ${fmt(t.rushEpaPerGame)}), def EPA allowed/g ${fmt(t.defEpaAllowedPerGame)} (#${defRank.get(t.team)}), ${t.games} games`
+
+  const header = `nflverse team EPA, ${seasonUsed} regular season (EPA = expected points added; higher is better on offense, lower is better on defense; passing + rushing only):`
+  if (args.team) {
+    const q = args.team.toLowerCase()
+    const hit = table.find((t) => t.team.toLowerCase() === q)
+    return hit ? `${header}\n${row(hit)}` : `${header}\nNo team matching "${args.team}" — nflverse uses abbreviations like KC, SF, PHI.`
+  }
+  const top = table.slice(0, 8).map(row)
+  const bestDefense = [...table].sort((a, b) => a.defEpaAllowedPerGame - b.defEpaAllowedPerGame).slice(0, 5).map((t) => `${t.team} ${fmt(t.defEpaAllowedPerGame)}`)
+  return `${header}\nTop offenses:\n${top.join('\n')}\nBest defenses (EPA allowed/g): ${bestDefense.join(', ')}`
+}
+
+// ---------------------------------------------------------------------------
+// NHL
+// ---------------------------------------------------------------------------
+
+type NhlStandings = {
+  standings?: {
+    teamName?: { default?: string }
+    teamAbbrev?: { default?: string }
+    divisionAbbrev?: string
+    conferenceAbbrev?: string
+    gamesPlayed?: number
+    wins?: number
+    losses?: number
+    otLosses?: number
+    points?: number
+    pointPctg?: number
+    goalDifferential?: number
+    l10Wins?: number
+    l10Losses?: number
+    l10OtLosses?: number
+    streakCode?: string
+    streakCount?: number
+  }[]
+}
+
+type NhlLeaders = Record<
+  string,
+  { firstName?: { default?: string }; lastName?: { default?: string }; teamAbbrev?: string; value?: number }[]
+>
+
+export async function getNhlData(kind: 'standings' | 'leaders', category = 'points'): Promise<string> {
+  if (kind === 'standings') {
+    const data = await fetchJson<NhlStandings>('https://api-web.nhle.com/v1/standings/now', 600)
+    const teams = [...(data.standings ?? [])].sort((a, b) => (b.points ?? 0) - (a.points ?? 0)).slice(0, 12)
+    if (teams.length === 0) return 'NHL standings are not available to show right now.'
+    return `NHL standings by points (api-web.nhle.com):\n${teams
+      .map(
+        (t, i) =>
+          `${i + 1}. ${t.teamName?.default ?? t.teamAbbrev?.default}: ${t.wins}-${t.losses}-${t.otLosses}, ${t.points} pts in ${t.gamesPlayed} GP, GD ${t.goalDifferential}, L10 ${t.l10Wins}-${t.l10Losses}-${t.l10OtLosses}, ${t.streakCode ?? ''}${t.streakCount ?? ''} (${t.conferenceAbbrev}/${t.divisionAbbrev})`,
+      )
+      .join('\n')}`
+  }
+
+  const allowed = ['points', 'goals', 'assists', 'plusMinus', 'toi']
+  const cat = allowed.includes(category) ? category : 'points'
+  const data = await fetchJson<NhlLeaders>(`https://api-web.nhle.com/v1/skater-stats-leaders/current?categories=${cat}&limit=10`, 600)
+  const leaders = data[cat] ?? []
+  if (leaders.length === 0) return `NHL ${cat} leaders are not available to show right now.`
+  return `NHL skater ${cat} leaders (api-web.nhle.com):\n${leaders
+    .map((p, i) => `${i + 1}. ${p.firstName?.default ?? ''} ${p.lastName?.default ?? ''} (${p.teamAbbrev}): ${fmt(p.value)}`)
+    .join('\n')}`
+}
+
+// ---------------------------------------------------------------------------
+// ESPN: universal player resolver + per-league season stats
+// ---------------------------------------------------------------------------
+
+type EspnSearchResponse = {
+  items?: { id: string; displayName: string; sport?: string; league?: string; subtitle?: string }[]
+}
+
+type EspnOverviewResponse = {
+  statistics?: {
+    labels?: string[]
+    displayNames?: string[]
+    splits?: { displayName?: string; stats?: string[] }[]
+  }
+}
+
+export async function resolveEspnPlayer(name: string) {
+  const data = await fetchJson<EspnSearchResponse>(
+    `https://site.web.api.espn.com/apis/common/v3/search?query=${encodeURIComponent(name)}&limit=5&type=player`,
+  )
+  return data.items?.[0] ?? null
+}
+
+async function getEspnPlayerStats(player: NonNullable<Awaited<ReturnType<typeof resolveEspnPlayer>>>): Promise<string | null> {
+  if (!player.sport || !player.league) return null
+  const overview = await fetchJson<EspnOverviewResponse>(
+    `https://site.web.api.espn.com/apis/common/v3/sports/${player.sport}/${player.league}/athletes/${player.id}/overview`,
+  )
+  const stats = overview.statistics
+  const labels = stats?.labels ?? []
+  const splits = (stats?.splits ?? []).slice(0, 2)
+  if (labels.length === 0 || splits.length === 0) return null
+
+  const body = splits
+    .map((s) => `${s.displayName ?? 'Season'}: ${labels.map((l, i) => `${l} ${s.stats?.[i] ?? '-'}`).join(', ')}`)
+    .join('\n')
+  return `${player.displayName} (${player.league.toUpperCase()}${player.subtitle ? `, ${player.subtitle}` : ''}) — ESPN:\n${body}`
+}
+
+/**
+ * Looks up a player by name across ESPN, the MLB Stats API / Baseball Savant,
+ * and nflverse, picking the richest source for the player's league.
+ */
+export async function lookupPlayer(name: string, now = new Date()): Promise<string> {
+  const player = await resolveEspnPlayer(name).catch(() => null)
+  const league = player?.league?.toLowerCase()
+  const sections: string[] = []
+
+  if (league === 'mlb' || !player) {
+    const mlb = await getMlbPlayerProfile(player?.displayName ?? name, now).catch(() => null)
+    if (mlb) sections.push(mlb)
+  }
+  if (league === 'nfl' || league === 'college-football' || !player) {
+    const nfl = league === 'college-football' ? null : await getNflPlayerStats(player?.displayName ?? name, now).catch(() => null)
+    if (nfl) sections.push(nfl)
+  }
+  if (player && sections.length === 0) {
+    const espn = await getEspnPlayerStats(player).catch(() => null)
+    if (espn) sections.push(espn)
+  }
+  if (player && league === 'nfl' && sections.length === 0) {
+    sections.push(`${player.displayName} (NFL) found on ESPN but no season stat line could be retrieved.`)
+  }
+
+  return sections.length > 0
+    ? sections.join('\n\n')
+    : `I could not verify stats for "${name}" right now. Answer from the live schedule context and your general knowledge, and label anything that may have changed recently as unconfirmed.`
+}

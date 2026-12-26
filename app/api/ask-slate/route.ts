@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { getTodaysGames } from '@/lib/espn'
 import { getGameVibe } from '@/lib/game-vibe'
 import { describeSeasonalContext, getSeasonalCategoryOrder } from '@/lib/season'
+import { getNflTeamEpa, getNhlData, getStatcastLeaderboard, lookupPlayer } from '@/lib/data-sources'
 
 // AI SDK routes `provider/model` strings through Vercel AI Gateway automatically.
 // Deployed Vercel projects authenticate with OIDC, so no AI Gateway API key is
@@ -44,6 +45,11 @@ const SPORTS_SOURCES = [
   'baseball-reference.com',
   'basketball-reference.com',
   'fivethirtyeight.com',
+  'fangraphs.com',
+  'baseballsavant.mlb.com',
+  'nextgenstats.nfl.com',
+  'hockey-reference.com',
+  'statmuse.com',
   'rotowire.com',
   'spotrac.com',
 ]
@@ -176,6 +182,77 @@ export async function POST(req: Request) {
           const home = next.competitors.find((c) => c.isHome)
           const away = next.competitors.find((c) => !c.isHome)
           return `${away?.shortName ?? '?'} @ ${home?.shortName ?? '?'} — ${new Date(next.date).toLocaleDateString()} (${next.leagueShort}). ${next.broadcasts.length > 0 ? `On: ${next.broadcasts.join(', ')}` : 'Broadcast TBD'}. Venue: ${next.venue ?? 'TBD'}.`
+        },
+      }),
+
+      playerStats: tool({
+        description:
+          'Look up a player\'s current season stats from structured sources: ESPN (any league), the official MLB Stats API plus Baseball Savant Statcast percentiles and expected stats (MLB), and nflverse (NFL, includes EPA/CPOE). Prefer this over webSearch for "how is X playing" or "X stats" questions.',
+        inputSchema: z.object({
+          name: z.string().describe('Full player name, e.g. "Aaron Judge", "Josh Allen", "Luka Doncic"'),
+        }),
+        execute: async ({ name }) => {
+          try {
+            return await lookupPlayer(name, now)
+          } catch (error) {
+            console.error('[Ask Slate] playerStats failed:', error)
+            return `I could not verify stats for "${name}" right now. Answer from the live schedule context and general knowledge, and label anything that may have changed recently as unconfirmed.`
+          }
+        },
+      }),
+
+      statcastLeaderboard: tool({
+        description:
+          'Baseball Savant Statcast leaderboards for MLB: expected stats (xwOBA, xBA, xSLG, xERA), batted-ball quality (exit velocity, barrel %, hard-hit %), or sprint speed. Use for "who is overperforming/underperforming", "hardest hitters", "fastest players".',
+        inputSchema: z.object({
+          board: z.enum(['expected', 'batted_ball', 'sprint_speed']),
+          role: z.enum(['batter', 'pitcher']).default('batter'),
+          sortBy: z
+            .string()
+            .optional()
+            .describe('Column to rank by, e.g. est_woba, xera, est_woba_minus_woba_diff, avg_hit_speed, brl_percent, sprint_speed'),
+          ascending: z.boolean().optional().describe('Rank lowest first (e.g. luckiest/unluckiest by diff columns).'),
+          limit: z.number().int().min(1).max(20).optional(),
+        }),
+        execute: async (args) => {
+          try {
+            return await getStatcastLeaderboard({ ...args, now })
+          } catch (error) {
+            console.error('[Ask Slate] statcastLeaderboard failed:', error)
+            return 'I could not verify the Statcast leaderboard right now. Say so plainly and answer what you can without it.'
+          }
+        },
+      }),
+
+      nflTeamAnalytics: tool({
+        description:
+          'NFL team efficiency from nflverse (nflfastR lineage): offensive EPA per game (passing and rushing) and defensive EPA allowed, with league ranks. Omit team for the league overview, or pass an abbreviation like KC, SF, PHI.',
+        inputSchema: z.object({
+          team: z.string().optional().describe('NFL team abbreviation, e.g. "KC"'),
+        }),
+        execute: async ({ team }) => {
+          try {
+            return await getNflTeamEpa({ team, now })
+          } catch (error) {
+            console.error('[Ask Slate] nflTeamAnalytics failed:', error)
+            return 'I could not verify NFL team analytics right now. Say so plainly and answer what you can without it.'
+          }
+        },
+      }),
+
+      nhlData: tool({
+        description: 'Official NHL standings or skater leaders (points, goals, assists, plusMinus, toi) from the NHL web API.',
+        inputSchema: z.object({
+          kind: z.enum(['standings', 'leaders']),
+          category: z.enum(['points', 'goals', 'assists', 'plusMinus', 'toi']).optional(),
+        }),
+        execute: async ({ kind, category }) => {
+          try {
+            return await getNhlData(kind, category)
+          } catch (error) {
+            console.error('[Ask Slate] nhlData failed:', error)
+            return 'I could not verify NHL data right now. Say so plainly and answer what you can without it.'
+          }
         },
       }),
 
@@ -330,7 +407,12 @@ export async function POST(req: Request) {
 
 You have access to:
 1. Live game schedules across MLB, NFL, NCAAF, club soccer (EPL, La Liga, Bundesliga, Serie A, Ligue 1, UCL/UEL, MLS), international soccer (Nations League, qualifiers, friendlies, World Cup and continental tournaments), F1, PGA, ATP, WTA, NBA, NCAAM (searchSchedule, findNextGame tools)
-2. Real-time web search (webSearch tool) spanning:
+2. Structured stats tools backed by free data sources:
+   - playerStats: ESPN (all leagues), MLB Stats API + Baseball Savant Statcast percentiles/expected stats, nflverse (EPA, CPOE)
+   - statcastLeaderboard: Baseball Savant leaderboards (expected stats, exit velo/barrels, sprint speed)
+   - nflTeamAnalytics: nflverse team EPA, offense and defense
+   - nhlData: official NHL standings and skater leaders
+3. Real-time web search (webSearch tool) spanning:
    - Live sports platforms: ESPN, The Athletic, league sites (MLB/NFL/NBA/NHL/F1/PGA/ATP/WTA/Premier League/UEFA/MLS), broadcasters (Fox Sports, Sky Sports, TSN, Sportsnet, BBC, Yahoo, The Score), and reference/analytics sites (Pro/Baseball/Basketball Reference, FiveThirtyEight, RotoWire, Spotrac)
    - Major news outlets: AP, Reuters, NYT, Washington Post, The Guardian, Bloomberg, USA Today
    - Social platforms: X/Twitter and Reddit for real-time buzz, insider reports, and fan reaction
@@ -338,7 +420,10 @@ You have access to:
 Rules:
 - Be direct, fast, and specific. No fluff.
 - For schedule/score questions → use searchSchedule or findNextGame.
-- For stats, trades, injuries, news, standings, analysis, or social buzz → use webSearch. Choose the scope deliberately: "sports" for official stats/news, "news" for business/legal/breaking wire stories, "social" (X/Twitter, Reddit) for insider reports, rumors, and reactions, "all" to cast the widest net, and "open" only when the topic is niche and none of the curated sources fit.
+- For player stat lines and "how is X playing" → use playerStats first. For MLB advanced metrics and over/underperformance (xwOBA, barrels, exit velocity, sprint speed) → statcastLeaderboard or playerStats. For NFL efficiency/EPA → nflTeamAnalytics or playerStats. For NHL standings/leaders → nhlData. Cite the source (ESPN, MLB Stats API, Baseball Savant, nflverse, NHL) and the season of the numbers.
+- FanGraphs (WAR, wRC+, FIP, projections) is not available as a direct data feed: use webSearch with sites ["fangraphs.com"] and recency "any" or "week". Say when a number came from a search snippet.
+- X/Twitter has no free data API, so reach it only through webSearch with scope "social".
+- For trades, injuries, news, anything the structured tools don't cover, or social buzz → use webSearch. Choose the scope deliberately: "sports" for official stats/news, "news" for business/legal/breaking wire stories, "social" (X/Twitter, Reddit) for insider reports, rumors, and reactions, "all" to cast the widest net, and "open" only when the topic is niche and none of the curated sources fit.
 - For breaking news and live rumors, set recency to "day" and prefer the "social" or "all" scope. For historical stats, set recency to "any".
 - Cite your source (site name, or handle/platform for X/Reddit) when using webSearch results.
 - Use **bold** for team names, player names, and key numbers. Use bullet points for lists of 3+ items.
