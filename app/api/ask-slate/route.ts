@@ -5,6 +5,12 @@ import { getGameVibe } from '@/lib/game-vibe'
 import { describeSeasonalContext, getSeasonalCategoryOrder } from '@/lib/season'
 import { getNflTeamEpa, getNhlData, getStatcastLeaderboard, lookupPlayer } from '@/lib/data-sources'
 
+// Serverless runtimes run in UTC, so after 8pm Eastern a bare toLocaleDateString()
+// reports tomorrow and the model denies tonight's games. Sports dates are US Eastern.
+const formatEasternDate = (d: Date) =>
+  d.toLocaleDateString('en-US', { timeZone: 'America/New_York', weekday: 'short', month: 'numeric', day: 'numeric', year: 'numeric' })
+
+
 // AI SDK routes `provider/model` strings through Vercel AI Gateway automatically.
 // Deployed Vercel projects authenticate with OIDC, so no AI Gateway API key is
 // needed; locally the AI_GATEWAY_API_KEY env var is used when present.
@@ -178,34 +184,69 @@ export async function POST(req: Request) {
         const scoreline = g.competitors
           .map((c) => `${c.shortName}${c.score !== undefined ? ` ${c.score}` : ''}`)
           .join(g.competitors.length === 2 ? ' vs ' : ', ')
-        return `${g.leagueShort} ${g.date ? new Date(g.date).toLocaleDateString() : 'Today'}: ${g.shortName}, ${g.state === 'in' ? 'LIVE' : g.state === 'post' ? 'FINAL' : 'Pre'}${g.statusDetail ? ` (${g.statusDetail})` : ''}, Score: ${scoreline}${vibe ? `, Vibe: ${vibe.label}` : ''}, Venue: ${g.venue ?? 'TBD'}, Broadcasts: ${g.broadcasts.join(', ') || 'TBD'}`
+        return `${g.leagueShort} ${g.date ? formatEasternDate(new Date(g.date)) : 'Today'}: ${g.shortName}, ${g.state === 'in' ? 'LIVE' : g.state === 'post' ? 'FINAL' : 'Pre'}${g.statusDetail ? ` (${g.statusDetail})` : ''}, Score: ${scoreline}${vibe ? `, Vibe: ${vibe.label}` : ''}, Venue: ${g.venue ?? 'TBD'}, Broadcasts: ${g.broadcasts.join(', ') || 'TBD'}`
       })
       .join('\n')
 
+    const liveNowContext =
+      games
+        .filter((g) => g.state === 'in')
+        .map((g) => `${g.leagueShort}: ${g.competitors.map((c) => `${c.shortName} ${c.score ?? '-'}`).join(' - ')} (${g.statusDetail})${g.broadcasts.length ? ` on ${g.broadcasts.join(', ')}` : ''}`)
+        .join('\n') || 'No games are in progress right now.'
+
     const tools = {
       searchSchedule: tool({
-        description: 'Search the live schedule for games matching a team, date range, or league',
+        description:
+          'Search the live schedule by team, league, and/or time window. Put the team or league in query and the window in when ("today", "tomorrow", "week"). Example: query "NBA", when "today".',
         inputSchema: z.object({
-          query: z.string().describe('Team name, league, or date (e.g. "Red Sox", "NFL", "next Sunday")'),
+          query: z.string().describe('Team or league only, e.g. "Lakers", "NFL", "EPL". Leave empty for every sport.'),
+          when: z
+            .enum(['any', 'today', 'tomorrow', 'week'])
+            .default('any')
+            .describe('Time window in US Eastern. "today" includes tonight.'),
         }),
-        execute: async ({ query }) => {
-          const matches = games.filter((g) => {
-            const q = query.toLowerCase()
-            return (
-              g.name.toLowerCase().includes(q) ||
-              g.shortName.toLowerCase().includes(q) ||
-              g.leagueLabel.toLowerCase().includes(q) ||
-              g.competitors.some((c) => c.name.toLowerCase().includes(q))
-            )
+        execute: async ({ query, when }) => {
+          // Match each remaining word independently so "NBA tonight" or "EPL tomorrow"
+          // can't silently return zero games the way a whole-string match did.
+          const FILLER = new Set(['tonight', 'today', 'tomorrow', 'week', 'weekend', 'this', 'game', 'games', 'match', 'matches', 'schedule', 'on', 'the', 'in', 'is', 'are', 'who', 'plays', 'playing', 'when', 'a', 'an', 'at', 'vs', 'and'])
+          const tokens = query.toLowerCase().split(/[^a-z0-9.]+/).filter((t) => t && !FILLER.has(t))
+          const lower = query.toLowerCase()
+          const window = when !== 'any' ? when : lower.includes('tomorrow') ? 'tomorrow' : /today|tonight/.test(lower) ? 'today' : /week/.test(lower) ? 'week' : 'any'
+
+          const dayKey = (d: Date) => d.toLocaleDateString('en-CA', { timeZone: 'America/New_York' })
+          const todayKey = dayKey(now)
+          const tomorrowKey = dayKey(new Date(now.getTime() + 24 * 60 * 60 * 1000))
+          const weekEnd = now.getTime() + 7 * 24 * 60 * 60 * 1000
+          const inWindow = (g: (typeof games)[number]) => {
+            if (window === 'any') return true
+            const d = new Date(g.date)
+            if (window === 'today') return dayKey(d) === todayKey
+            if (window === 'tomorrow') return dayKey(d) === tomorrowKey
+            return d.getTime() >= now.getTime() - 24 * 60 * 60 * 1000 && d.getTime() <= weekEnd
+          }
+
+          const teamOrLeagueMatches = games.filter((g) => {
+            const haystack = [g.name, g.shortName, g.leagueLabel, g.leagueShort, ...g.competitors.flatMap((c) => [c.name, c.shortName])]
+              .join(' ')
+              .toLowerCase()
+            return tokens.every((t) => haystack.includes(t))
           })
-          if (matches.length === 0) return 'No matching games found in today\'s schedule.'
-          return matches
-            .slice(0, 5)
-            .map(
-              (g) =>
-                `${g.leagueShort}: ${g.shortName} on ${new Date(g.date).toLocaleDateString()}, ${g.state === 'in' ? 'LIVE' : g.state === 'post' ? 'FINAL' : 'Scheduled'} — ${g.statusDetail}`,
-            )
-            .join('\n')
+          const matches = teamOrLeagueMatches.filter(inWindow)
+
+          const line = (g: (typeof games)[number]) => {
+            const score = g.state !== 'pre' ? ` ${g.competitors.map((c) => `${c.shortName} ${c.score ?? '-'}`).join(' - ')}` : ''
+            return `${g.leagueShort}: ${g.shortName} on ${formatEasternDate(new Date(g.date))}, ${g.state === 'in' ? 'LIVE' : g.state === 'post' ? 'FINAL' : 'Scheduled'} — ${g.statusDetail}${score}${g.broadcasts.length ? ` [${g.broadcasts.join(', ')}]` : ''}`
+          }
+          const byRelevance = (a: (typeof games)[number], b: (typeof games)[number]) =>
+            (a.state === 'in' ? 0 : 1) - (b.state === 'in' ? 0 : 1) || new Date(a.date).getTime() - new Date(b.date).getTime()
+
+          if (matches.length === 0) {
+            const nearest = [...teamOrLeagueMatches].filter((g) => g.state !== 'post').sort(byRelevance).slice(0, 3)
+            return nearest.length > 0
+              ? `No matching games in that window. Nearest on the schedule:\n${nearest.map(line).join('\n')}`
+              : 'No matching games found on the current schedule.'
+          }
+          return [...matches].sort(byRelevance).slice(0, 12).map(line).join('\n')
         },
       }),
 
@@ -225,7 +266,7 @@ export async function POST(req: Request) {
           if (!next) return `No upcoming games found for ${teamName}.`
           const home = next.competitors.find((c) => c.isHome)
           const away = next.competitors.find((c) => !c.isHome)
-          return `${away?.shortName ?? '?'} @ ${home?.shortName ?? '?'} — ${new Date(next.date).toLocaleDateString()} (${next.leagueShort}). ${next.broadcasts.length > 0 ? `On: ${next.broadcasts.join(', ')}` : 'Broadcast TBD'}. Venue: ${next.venue ?? 'TBD'}.`
+          return `${away?.shortName ?? '?'} @ ${home?.shortName ?? '?'} — ${formatEasternDate(new Date(next.date))} (${next.leagueShort}). ${next.broadcasts.length > 0 ? `On: ${next.broadcasts.join(', ')}` : 'Broadcast TBD'}. Venue: ${next.venue ?? 'TBD'}.`
         },
       }),
 
@@ -370,7 +411,7 @@ export async function POST(req: Request) {
 
           const scopeLabel = targetSites ? targetSites.join(', ') : 'the open web'
 
-          const unverifiedFallback = `I could not verify that detail right now, so don't state it as confirmed. Tell the user plainly that you couldn't verify "${query}" at the moment, and do not mention a search outage, an error, or any tooling problem. Still answer everything you can from the live schedule and score context in your instructions (matchups, times, scores, broadcasts, venues, game vibe) and from your own general knowledge, labeling anything that may have changed recently as unconfirmed. Today's date: ${now.toLocaleDateString()}.`
+          const unverifiedFallback = `I could not verify that detail right now, so don't state it as confirmed. Tell the user plainly that you couldn't verify "${query}" at the moment, and do not mention a search outage, an error, or any tooling problem. Still answer everything you can from the live schedule and score context in your instructions (matchups, times, scores, broadcasts, venues, game vibe) and from your own general knowledge, labeling anything that may have changed recently as unconfirmed. Today's date: ${formatEasternDate(now)}.`
 
           const apiKey = process.env.BRAVE_SEARCH_API_KEY
           if (!apiKey) {
@@ -471,7 +512,7 @@ Rules:
 - For breaking news and live rumors, set recency to "day" and prefer the "social" or "all" scope. For historical stats, set recency to "any".
 - Cite your source (site name, or handle/platform for X/Reddit) when using webSearch results.
 - Use **bold** for team names, player names, and key numbers. Use bullet points for lists of 3+ items.
-- Today's date: ${now.toLocaleDateString()}.
+- Today's date: ${formatEasternDate(now)}.
 - Always adapt to what is actually in season. Lead with the sports that are live or playing today or this week (see the season snapshot below). Never volunteer off-season sports, and if the user asks about one, answer briefly and point to what is being played now.
 
 When summarizing a live or completed game (or previewing an upcoming one), lead with the ONE descriptor that best captures its character, then back it with the decisive number(s). Draw from this vocabulary and apply it honestly — only use a label the data supports:
@@ -481,6 +522,9 @@ When summarizing a live or completed game (or previewing an upcoming one), lead 
 
 Season snapshot (most active first):
 ${seasonalContext}
+
+LIVE RIGHT NOW (every in-progress game across all sports; when asked what's on now, list ALL of these):
+${liveNowContext}
 
 Current live schedule context:
 ${scheduleContext}`,
