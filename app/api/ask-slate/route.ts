@@ -74,8 +74,49 @@ const ALL_SOURCES = [...SPORTS_SOURCES, ...NEWS_SOURCES, ...SOCIAL_SOURCES]
 // Mark as dynamic so Next.js doesn't try to cache a streaming response.
 export const dynamic = 'force-dynamic'
 
+const MAX_QUESTION_LENGTH = 500
+const RATE_LIMIT = 20
+const RATE_WINDOW_MS = 60_000
+const TOOL_CACHE_TTL_MS = 45_000
+
+// Best-effort per-instance limits: they blunt abuse of the paid model and the
+// free upstream APIs, but each serverless instance keeps its own counters.
+const hits = new Map<string, number[]>()
+function isRateLimited(ip: string, nowMs: number) {
+  const recent = (hits.get(ip) ?? []).filter((t) => nowMs - t < RATE_WINDOW_MS)
+  recent.push(nowMs)
+  hits.set(ip, recent)
+  if (hits.size > 5000) {
+    for (const [key, times] of hits) {
+      if (times.every((t) => nowMs - t >= RATE_WINDOW_MS)) hits.delete(key)
+    }
+  }
+  return recent.length > RATE_LIMIT
+}
+
+// Repeated popular questions reuse tool results for a short window.
+const toolCache = new Map<string, { at: number; value: unknown }>()
+async function cachedTool<T>(key: string, load: () => Promise<T>): Promise<T> {
+  const nowMs = Date.now()
+  const hit = toolCache.get(key)
+  if (hit && nowMs - hit.at < TOOL_CACHE_TTL_MS) return hit.value as T
+  const value = await load()
+  toolCache.set(key, { at: nowMs, value })
+  if (toolCache.size > 300) {
+    for (const [k, v] of toolCache) {
+      if (nowMs - v.at >= TOOL_CACHE_TTL_MS) toolCache.delete(k)
+    }
+  }
+  return value
+}
+
 export async function POST(req: Request) {
   try {
+    const ip = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown'
+    if (isRateLimited(ip, Date.now())) {
+      return Response.json({ error: 'Too many questions. Give it a minute and try again.' }, { status: 429 })
+    }
+
     // AI SDK v7 useChat sends { messages: UIMessage[] } where each message has
     // a `parts` array, not a plain `content` string. We also still support the
     // legacy { question: string } shape for direct API calls.
@@ -109,6 +150,9 @@ export async function POST(req: Request) {
 
     if (!question) {
       return Response.json({ error: 'Question required' }, { status: 400 })
+    }
+    if (question.length > MAX_QUESTION_LENGTH) {
+      return Response.json({ error: `Keep questions under ${MAX_QUESTION_LENGTH} characters.` }, { status: 413 })
     }
 
     const { games } = await getTodaysGames()
@@ -193,7 +237,7 @@ export async function POST(req: Request) {
         }),
         execute: async ({ name }) => {
           try {
-            return await lookupPlayer(name, now)
+            return await cachedTool(`player:${name.toLowerCase()}`, () => lookupPlayer(name, now))
           } catch (error) {
             console.error('[Ask Slate] playerStats failed:', error)
             return `I could not verify stats for "${name}" right now. Answer from the live schedule context and general knowledge, and label anything that may have changed recently as unconfirmed.`
@@ -216,7 +260,7 @@ export async function POST(req: Request) {
         }),
         execute: async (args) => {
           try {
-            return await getStatcastLeaderboard({ ...args, now })
+            return await cachedTool(`statcast:${JSON.stringify(args)}`, () => getStatcastLeaderboard({ ...args, now }))
           } catch (error) {
             console.error('[Ask Slate] statcastLeaderboard failed:', error)
             return 'I could not verify the Statcast leaderboard right now. Say so plainly and answer what you can without it.'
@@ -232,7 +276,7 @@ export async function POST(req: Request) {
         }),
         execute: async ({ team }) => {
           try {
-            return await getNflTeamEpa({ team, now })
+            return await cachedTool(`nfl:${team ?? 'league'}`, () => getNflTeamEpa({ team, now }))
           } catch (error) {
             console.error('[Ask Slate] nflTeamAnalytics failed:', error)
             return 'I could not verify NFL team analytics right now. Say so plainly and answer what you can without it.'
@@ -248,7 +292,7 @@ export async function POST(req: Request) {
         }),
         execute: async ({ kind, category }) => {
           try {
-            return await getNhlData(kind, category)
+            return await cachedTool(`nhl:${kind}:${category ?? ''}`, () => getNhlData(kind, category))
           } catch (error) {
             console.error('[Ask Slate] nhlData failed:', error)
             return 'I could not verify NHL data right now. Say so plainly and answer what you can without it.'
